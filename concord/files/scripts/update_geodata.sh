@@ -21,48 +21,72 @@ update_china_ip() {
 	local v6_url="https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn6.txt"
 	local tmp4="/tmp/concord/cn4.txt"
 	local tmp6="/tmp/concord/cn6.txt"
+	local rc=0
 
 	concord_log "GeoData" "Updating China IPv4 nft set..."
 	if curl -fsSL --connect-timeout 15 --max-time 60 -o "$tmp4" "$(wrap_url "$v4_url")"; then
-		{
-			echo "table inet concord {"
-			echo "  set china_ip {"
-			echo "    type ipv4_addr"
-			echo "    flags interval"
-			echo "    auto-merge"
-			echo "    elements = {"
-			awk 'NF && $0 !~ /^#/ { printf "      %s,\n", $1 }' "$tmp4"
-			echo "    }"
-			echo "  }"
-			echo "}"
-		} > "$NFTABLES_DIR/china_ip.nft.new"
-		mv -f "$NFTABLES_DIR/china_ip.nft.new" "$NFTABLES_DIR/china_ip.nft"
+		local cnt4
+		cnt4="$(awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ { n++ } END { print n+0 }' "$tmp4")"
+		if [ "$cnt4" -gt 100 ]; then
+			{
+				echo "table inet concord {"
+				echo "  set china_ip {"
+				echo "    type ipv4_addr"
+				echo "    flags interval"
+				echo "    auto-merge"
+				echo "    elements = {"
+				awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ { printf "      %s,\n", $1 }' "$tmp4"
+				echo "    }"
+				echo "  }"
+				echo "}"
+			} > "$NFTABLES_DIR/china_ip.nft.new"
+			mv -f "$NFTABLES_DIR/china_ip.nft.new" "$NFTABLES_DIR/china_ip.nft"
+			concord_log "GeoData" "China IPv4 nft set updated (${cnt4} entries)."
+		else
+			concord_log "GeoData" "China IPv4 list invalid (${cnt4} entries); keeping existing set."
+			rc=1
+		fi
 		rm -f "$tmp4"
-		concord_log "GeoData" "China IPv4 nft set updated."
+	else
+		concord_log "GeoData" "Failed to download China IPv4 list."
+		rc=1
 	fi
 
 	concord_log "GeoData" "Updating China IPv6 nft set..."
 	if curl -fsSL --connect-timeout 15 --max-time 60 -o "$tmp6" "$(wrap_url "$v6_url")"; then
-		{
-			echo "table inet concord {"
-			echo "  set china_ip6 {"
-			echo "    type ipv6_addr"
-			echo "    flags interval"
-			echo "    auto-merge"
-			echo "    elements = {"
-			awk 'NF && $0 !~ /^#/ { printf "      %s,\n", $1 }' "$tmp6"
-			echo "    }"
-			echo "  }"
-			echo "}"
-		} > "$NFTABLES_DIR/china_ip6.nft.new"
-		mv -f "$NFTABLES_DIR/china_ip6.nft.new" "$NFTABLES_DIR/china_ip6.nft"
+		local cnt6
+		cnt6="$(awk '/^[0-9a-fA-F:]+(\/[0-9]+)?$/ && /:/ { n++ } END { print n+0 }' "$tmp6")"
+		if [ "$cnt6" -gt 50 ]; then
+			{
+				echo "table inet concord {"
+				echo "  set china_ip6 {"
+				echo "    type ipv6_addr"
+				echo "    flags interval"
+				echo "    auto-merge"
+				echo "    elements = {"
+				awk '/^[0-9a-fA-F:]+(\/[0-9]+)?$/ && /:/ { printf "      %s,\n", $1 }' "$tmp6"
+				echo "    }"
+				echo "  }"
+				echo "}"
+			} > "$NFTABLES_DIR/china_ip6.nft.new"
+			mv -f "$NFTABLES_DIR/china_ip6.nft.new" "$NFTABLES_DIR/china_ip6.nft"
+			concord_log "GeoData" "China IPv6 nft set updated (${cnt6} entries)."
+		else
+			concord_log "GeoData" "China IPv6 list invalid (${cnt6} entries); keeping existing set."
+			rc=1
+		fi
 		rm -f "$tmp6"
-		concord_log "GeoData" "China IPv6 nft set updated."
+	else
+		concord_log "GeoData" "Failed to download China IPv6 list."
+		rc=1
 	fi
+
+	return "$rc"
 }
 
 update_geodata() {
 	local target_dir="$RUN_HOME_DIR"
+	local rc=0
 	mkdir -p "$target_dir"
 	local base="https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download"
 	for f in country.mmdb geosite.dat; do
@@ -72,9 +96,16 @@ update_geodata() {
 			geosite.dat) dst="$target_dir/GeoSite.dat" ;;
 		esac
 		concord_log "GeoData" "Downloading $f..."
-		curl -fsSL --connect-timeout 15 --max-time 120 -o "${dst}.new" "$(wrap_url "${base}/${f}")" && mv -f "${dst}.new" "$dst" || rm -f "${dst}.new"
+		if curl -fsSL --connect-timeout 15 --max-time 120 -o "${dst}.new" "$(wrap_url "${base}/${f}")" && [ -s "${dst}.new" ]; then
+			mv -f "${dst}.new" "$dst"
+		else
+			rm -f "${dst}.new"
+			concord_log "GeoData" "Failed to download $f."
+			rc=1
+		fi
 	done
-	concord_log "GeoData" "GeoData update finished."
+	concord_log "GeoData" "GeoData update finished (rc=${rc})."
+	return "$rc"
 }
 
 case "${1:-all}" in

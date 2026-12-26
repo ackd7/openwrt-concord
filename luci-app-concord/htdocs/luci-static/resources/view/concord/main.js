@@ -1072,8 +1072,8 @@ return view.extend({
 			await uci.save();
 			await uci.apply();
 			if (applyReload && state.status.running) {
-				await api.serviceAction('reload');
-				showToast('分流规则已保存并热重载生效');
+				const r = await api.serviceAction('reload');
+				showToast(r && r.ok ? '分流规则已保存并热重载生效' : '分流规则已保存，但热重载失败，请查看日志');
 			} else {
 				showToast('分流规则已保存至 UCI');
 			}
@@ -1467,16 +1467,20 @@ return view.extend({
 									showToast('请填写订阅名称和链接');
 									return;
 								}
-								await api.saveSubscription({
+								const r = await api.saveSubscription({
 									name: name,
 									url: url,
 									user_agent: refs.subUaInput.value.trim() || 'clash.meta',
 									auto_update: false
 								});
-								refs.subNameInput.value = '';
-								refs.subUrlInput.value = '';
-								showToast('已添加订阅 ' + name);
-								await refreshProfiles();
+								if (r && r.ok) {
+									refs.subNameInput.value = '';
+									refs.subUrlInput.value = '';
+									showToast('已添加订阅 ' + name);
+									await refreshProfiles();
+								} else {
+									showToast('添加订阅失败：' + ((r && r.error) || '未知错误'));
+								}
 							}
 						})
 					]),
@@ -1722,8 +1726,8 @@ return view.extend({
 			await uci.save();
 			await uci.apply();
 			if (applyReload && state.status.running) {
-				await api.serviceAction('reload');
-				showToast('配置已保存并热重载生效');
+				const r = await api.serviceAction('reload');
+				showToast(r && r.ok ? '配置已保存并热重载生效' : '配置已保存，但热重载失败，请查看日志');
 			} else {
 				showToast('UCI 配置已保存');
 			}
@@ -1743,7 +1747,8 @@ return view.extend({
 						makePickerRow('DNS 增强模式', 'Fake-IP 响应最快，且内置 Tailscale 排除', 'dns_mode', 'dns_mode'),
 						makeSwitchRow('IPv4 透明代理', '接管局域网及路由器本机 IPv4 流量', 'ipv4_proxy'),
 						makeSwitchRow('IPv6 透明代理', '接管双栈 IPv6 流量', 'ipv6_proxy'),
-						makeSwitchRow('IPv4 / IPv6 DNS 劫持', '将 53 端口查询重定向至 Concord DNS', 'ipv4_dns_hijack'),
+						makeSwitchRow('IPv4 DNS 劫持', '将 IPv4 53 端口查询重定向至 Concord DNS', 'ipv4_dns_hijack'),
+						makeSwitchRow('IPv6 DNS 劫持', '将 IPv6 53 端口查询重定向至 Concord DNS', 'ipv6_dns_hijack'),
 						makeSwitchRow('拦截 QUIC (UDP 443)', '引导浏览器回退到 HTTP/2 TCP，提升流媒体稳定性', 'drop_quic_443'),
 						makeSwitchRow('自动放行 Tailscale', '绕过 100.64.0.0/10 及 UDP 41641、3478', 'bypass_tailscale'),
 						makeSwitchRow('nftables 绕过国内 IP', '在内核层直接跳过 China IPv4/IPv6 集合', 'bypass_china_ip'),
@@ -1929,6 +1934,7 @@ return view.extend({
 		root.appendChild(toast);
 
 		// Hydrate initial view in-place
+		syncModeUi(draft.mode);
 		applyStatusToDom(initialStatus);
 		renderProfilesTables();
 		loadIntoEditor('mixin', '', 'mixin.yaml');
