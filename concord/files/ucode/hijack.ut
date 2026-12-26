@@ -28,9 +28,11 @@
 	const ipv6_proxy = uci_bool(uci.get('concord', 'proxy', 'ipv6_proxy'), true);
 	const ipv4_dns_hijack = uci_bool(uci.get('concord', 'proxy', 'ipv4_dns_hijack'), true);
 	const ipv6_dns_hijack = uci_bool(uci.get('concord', 'proxy', 'ipv6_dns_hijack'), true);
+	const fake_ip_ping_hijack = uci_bool(uci.get('concord', 'proxy', 'fake_ip_ping_hijack'), true);
 	const router_proxy = uci_bool(uci.get('concord', 'proxy', 'router_proxy'), true);
 	const lan_proxy = uci_bool(uci.get('concord', 'proxy', 'lan_proxy'), true);
 	const drop_quic_443 = uci_bool(uci.get('concord', 'proxy', 'drop_quic_443'), true);
+	const common_ports_only = uci_bool(uci.get('concord', 'proxy', 'common_ports_only'), false);
 	const bypass_china_ip = uci_bool(uci.get('concord', 'proxy', 'bypass_china_ip'), false);
 	const bypass_china_ip6 = uci_bool(uci.get('concord', 'proxy', 'bypass_china_ip6'), false);
 	const bypass_tailscale = uci_bool(uci.get('concord', 'proxy', 'bypass_tailscale'), true);
@@ -119,6 +121,11 @@
 		if (index(bypass_udp_ports, '41641') < 0) push(bypass_udp_ports, '41641');
 		if (index(bypass_udp_ports, '3478') < 0) push(bypass_udp_ports, '3478');
 	}
+
+	const proxy_tcp_raw = trim(uci.get('concord', 'proxy', 'proxy_tcp_ports') || '21 22 53 80 123 143 194 443 465 587 853 993 995 5222 8080 8443');
+	const proxy_udp_raw = trim(uci.get('concord', 'proxy', 'proxy_udp_ports') || '53 123 443 853 3478 5222 8443');
+	const proxy_tcp_ports = filter(split(proxy_tcp_raw, /[ \t,]+/), valid_port);
+	const proxy_udp_ports = filter(split(proxy_udp_raw, /[ \t,]+/), valid_port);
 
 	const lan_interfaces = uci_array(uci.get('concord', 'proxy', 'lan_inbound_interface'));
 	const lan_devices = [];
@@ -231,6 +238,20 @@ table inet concord {
 	}
 	{% endif %}
 
+	{% if (common_ports_only && length(proxy_tcp_ports) > 0): %}
+	set proxy_tcp_ports {
+		type inet_service
+		elements = { {{ join(', ', proxy_tcp_ports) }} }
+	}
+	{% endif %}
+
+	{% if (common_ports_only && length(proxy_udp_ports) > 0): %}
+	set proxy_udp_ports {
+		type inet_service
+		elements = { {{ join(', ', proxy_udp_ports) }} }
+	}
+	{% endif %}
+
 	{% if (lan_proxy): %}
 	chain dstnat_lan {
 		type nat hook prerouting priority dstnat + 1; policy accept;
@@ -257,6 +278,12 @@ table inet concord {
 		{% if (length(dns_nfproto) > 0): %}
 		meta nfproto @dns_nfproto meta l4proto { tcp, udp } th dport 53 counter redirect to :{{ dns_port }}
 		{% endif %}
+		{% if (fake_ip_ping_hijack && ipv4_proxy && length(fake_ip_range) > 0): %}
+		icmp type echo-request ip daddr {{ fake_ip_range }} counter redirect
+		{% endif %}
+		{% if (fake_ip_ping_hijack && ipv6_proxy && length(fake_ip6_range) > 0): %}
+		icmpv6 type echo-request ip6 daddr {{ fake_ip6_range }} counter redirect
+		{% endif %}
 		{% if (tcp_mode == 'redirect'): %}
 		meta nfproto != @proxy_nfproto return
 		meta l4proto != tcp return
@@ -269,6 +296,14 @@ table inet concord {
 		{% endif %}
 		{% if (has_cn6): %}
 		ip6 daddr @china_ip6 return
+		{% endif %}
+		{% if (common_ports_only && length(proxy_tcp_ports) > 0): %}
+		{% if (ipv4_proxy): %}
+		meta nfproto ipv4 tcp dport != @proxy_tcp_ports {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
+		{% endif %}
+		{% if (ipv6_proxy): %}
+		meta nfproto ipv6 tcp dport != @proxy_tcp_ports {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
+		{% endif %}
 		{% endif %}
 		meta l4proto tcp counter redirect to :{{ redir_port }}
 		{% endif %}
@@ -317,6 +352,22 @@ table inet concord {
 		{% if (drop_quic_443): %}
 		meta l4proto udp udp dport 443 counter reject
 		{% endif %}
+		{% if (common_ports_only && length(proxy_tcp_ports) > 0): %}
+		{% if (ipv4_proxy): %}
+		meta nfproto ipv4 meta l4proto tcp tcp dport != @proxy_tcp_ports {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
+		{% endif %}
+		{% if (ipv6_proxy): %}
+		meta nfproto ipv6 meta l4proto tcp tcp dport != @proxy_tcp_ports {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
+		{% endif %}
+		{% endif %}
+		{% if (common_ports_only && length(proxy_udp_ports) > 0): %}
+		{% if (ipv4_proxy): %}
+		meta nfproto ipv4 meta l4proto udp udp dport != @proxy_udp_ports {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
+		{% endif %}
+		{% if (ipv6_proxy): %}
+		meta nfproto ipv6 meta l4proto udp udp dport != @proxy_udp_ports {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
+		{% endif %}
+		{% endif %}
 		{% if (tcp_mode == 'tproxy'): %}
 		meta l4proto tcp meta mark set meta mark & {{ tproxy_fw_umask }} | {{ tproxy_fw_mark }} tproxy to :{{ tproxy_port }} counter accept
 		{% elif (tcp_mode == 'tun'): %}
@@ -349,6 +400,12 @@ table inet concord {
 		{% if (length(dns_nfproto) > 0): %}
 		meta nfproto @dns_nfproto meta l4proto { tcp, udp } th dport 53 counter redirect to :{{ dns_port }}
 		{% endif %}
+		{% if (fake_ip_ping_hijack && ipv4_proxy && length(fake_ip_range) > 0): %}
+		icmp type echo-request ip daddr {{ fake_ip_range }} counter redirect
+		{% endif %}
+		{% if (fake_ip_ping_hijack && ipv6_proxy && length(fake_ip6_range) > 0): %}
+		icmpv6 type echo-request ip6 daddr {{ fake_ip6_range }} counter redirect
+		{% endif %}
 		{% if (tcp_mode == 'redirect'): %}
 		meta nfproto != @proxy_nfproto return
 		meta l4proto != tcp return
@@ -361,6 +418,14 @@ table inet concord {
 		{% endif %}
 		{% if (has_cn6): %}
 		ip6 daddr @china_ip6 return
+		{% endif %}
+		{% if (common_ports_only && length(proxy_tcp_ports) > 0): %}
+		{% if (ipv4_proxy): %}
+		meta nfproto ipv4 tcp dport != @proxy_tcp_ports {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
+		{% endif %}
+		{% if (ipv6_proxy): %}
+		meta nfproto ipv6 tcp dport != @proxy_tcp_ports {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
+		{% endif %}
 		{% endif %}
 		meta l4proto tcp counter redirect to :{{ redir_port }}
 		{% endif %}
@@ -389,6 +454,22 @@ table inet concord {
 		{% endif %}
 		{% if (drop_quic_443): %}
 		meta l4proto udp udp dport 443 counter reject
+		{% endif %}
+		{% if (common_ports_only && length(proxy_tcp_ports) > 0): %}
+		{% if (ipv4_proxy): %}
+		meta nfproto ipv4 meta l4proto tcp tcp dport != @proxy_tcp_ports {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
+		{% endif %}
+		{% if (ipv6_proxy): %}
+		meta nfproto ipv6 meta l4proto tcp tcp dport != @proxy_tcp_ports {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
+		{% endif %}
+		{% endif %}
+		{% if (common_ports_only && length(proxy_udp_ports) > 0): %}
+		{% if (ipv4_proxy): %}
+		meta nfproto ipv4 meta l4proto udp udp dport != @proxy_udp_ports {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
+		{% endif %}
+		{% if (ipv6_proxy): %}
+		meta nfproto ipv6 meta l4proto udp udp dport != @proxy_udp_ports {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
+		{% endif %}
 		{% endif %}
 		{% if (tcp_mode == 'tproxy'): %}
 		meta l4proto tcp meta mark set meta mark & {{ tproxy_fw_umask }} | {{ tproxy_fw_mark }} counter accept

@@ -198,6 +198,11 @@ return view.extend({
 			proxies: null,
 			proxiesLoading: false,
 			proxiesError: '',
+			proxiesView: 'groups',
+			connections: null,
+			connectionsLoading: false,
+			connectionsError: '',
+			connFilter: '',
 			selectedGroup: '',
 			logTab: 'app',
 			editorKind: 'mixin',
@@ -341,7 +346,10 @@ return view.extend({
 				navButtons[t.id].setAttribute('aria-selected', active ? 'true' : 'false');
 				panels[t.id].classList.toggle('is-active', active);
 			}
-			if (tabId === 'proxies') loadProxies();
+			if (tabId === 'proxies') {
+				if (state.proxiesView === 'connections') loadConnections(false);
+				else loadProxies();
+			}
 			if (tabId === 'shunt') refreshProfileGroups();
 			if (tabId === 'profiles') refreshProfiles();
 			if (tabId === 'logs') refreshLogs();
@@ -565,6 +573,48 @@ return view.extend({
 
 		refs.groupTabs = el('div', { className: 'cd-chip-row' });
 		refs.proxyBody = el('div', { className: 'cd-card-stack' });
+		refs.connSection = el('div', { className: 'cd-card-stack', hidden: true });
+		refs.connSummary = el('div', { className: 'cd-chip-row' });
+		refs.connFilterInput = el('input', {
+			type: 'text',
+			className: 'cd-input',
+			placeholder: '按主机名、来源 IP、命中规则或出站节点筛选连接',
+			onInput: () => {
+				state.connFilter = refs.connFilterInput.value.trim().toLowerCase();
+				renderConnectionsView();
+			}
+		});
+		refs.connTbody = el('tbody');
+		refs.connStateWrap = el('div');
+
+		const proxySubTabBtns = {};
+		const switchProxiesView = (sub) => {
+			state.proxiesView = sub;
+			for (const k of Object.keys(proxySubTabBtns)) {
+				proxySubTabBtns[k].setAttribute('aria-pressed', k === sub ? 'true' : 'false');
+			}
+			const isConn = sub === 'connections';
+			refs.groupTabs.hidden = isConn;
+			refs.proxyBody.hidden = isConn;
+			refs.connSection.hidden = !isConn;
+			if (isConn) loadConnections(false);
+			else loadProxies();
+		};
+		refs.proxySubTabs = el('div', { className: 'cd-chip-row' }, [
+			{ id: 'groups', label: '策略组与节点' },
+			{ id: 'connections', label: '实时连接监控' }
+		].map((st) => {
+			const b = el('button', {
+				type: 'button',
+				className: 'cd-chip',
+				'aria-pressed': state.proxiesView === st.id ? 'true' : 'false',
+				textContent: st.label,
+				onClick: () => switchProxiesView(st.id)
+			});
+			proxySubTabBtns[st.id] = b;
+			return b;
+		}));
+
 		refs.btnTestGroup = el('button', {
 			type: 'button',
 			className: 'cd-btn cd-btn-sand cd-btn-sm',
@@ -734,17 +784,177 @@ return view.extend({
 			}
 		};
 
+		const renderConnectionsView = () => {
+			refs.connStateWrap.innerHTML = '';
+			refs.connSummary.innerHTML = '';
+			refs.connTbody.innerHTML = '';
+			if (!state.status.running) {
+				refs.connStateWrap.appendChild(el('div', { className: 'cd-state-box' }, [
+					el('h3', { className: 'cd-state-title', textContent: 'Concord 核心尚未运行' }),
+					el('p', { className: 'cd-state-desc', textContent: '启动核心后，这里可实时查看活跃连接、命中规则与出站链路，并支持一键断开单条或全部连接。' })
+				]));
+				return;
+			}
+			if (state.connectionsLoading && !state.connections) {
+				refs.connStateWrap.appendChild(el('div', { className: 'cd-skel' }));
+				return;
+			}
+			if (state.connectionsError) {
+				refs.connStateWrap.appendChild(el('div', { className: 'cd-state-box' }, [
+					el('h3', { className: 'cd-state-title', textContent: '无法读取实时连接' }),
+					el('p', { className: 'cd-state-desc', textContent: state.connectionsError })
+				]));
+				return;
+			}
+			const data = state.connections || {};
+			const list = Array.isArray(data.connections) ? data.connections : [];
+			refs.connSummary.appendChild(el('span', { className: 'cd-badge cd-badge-active', textContent: '活跃连接：' + list.length }));
+			refs.connSummary.appendChild(el('span', { className: 'cd-badge cd-num', textContent: '累计下载：' + fmtBytes(data.downloadTotal || 0) }));
+			refs.connSummary.appendChild(el('span', { className: 'cd-badge cd-num', textContent: '累计上传：' + fmtBytes(data.uploadTotal || 0) }));
+
+			const q = state.connFilter;
+			const filtered = list.filter((c) => {
+				if (!q) return true;
+				const m = c.metadata || {};
+				const host = String(m.host || m.destinationIP || '').toLowerCase();
+				const src = String(m.sourceIP || '').toLowerCase();
+				const rule = String(c.rule || '') + ' ' + String(c.rulePayload || '');
+				const chains = Array.isArray(c.chains) ? c.chains.join(' ').toLowerCase() : '';
+				return host.includes(q) || src.includes(q) || rule.toLowerCase().includes(q) || chains.includes(q);
+			});
+			filtered.sort((a, b) => ((Number(b.download) || 0) + (Number(b.upload) || 0)) - ((Number(a.download) || 0) + (Number(a.upload) || 0)));
+
+			if (filtered.length === 0) {
+				refs.connTbody.appendChild(el('tr', null, [
+					el('td', { colSpan: '6', textContent: q ? '没有匹配筛选条件的活跃连接。' : '当前没有活跃连接。' })
+				]));
+				return;
+			}
+			const visible = filtered.slice(0, 100);
+			for (const c of visible) {
+				const m = c.metadata || {};
+				const host = (m.host || m.destinationIP || '-') + (m.destinationPort ? ':' + m.destinationPort : '');
+				const src = (m.sourceIP || '-') + (m.sourcePort ? ':' + m.sourcePort : '');
+				const proto = String(m.network || '').toUpperCase();
+				const ruleTxt = (c.rule || '-') + (c.rulePayload ? ' (' + c.rulePayload + ')' : '');
+				const chainTxt = Array.isArray(c.chains) && c.chains.length > 0 ? c.chains.slice().reverse().join(' → ') : '-';
+				const trafficTxt = '↑ ' + fmtBytes(c.upload || 0) + ' / ↓ ' + fmtBytes(c.download || 0);
+				refs.connTbody.appendChild(el('tr', null, [
+					el('td', null, [
+						el('strong', { className: 'cd-num', textContent: host }),
+						proto ? el('span', { className: 'cd-badge', textContent: proto, style: 'margin-left:6px' }) : null
+					]),
+					el('td', { className: 'cd-num', textContent: src }),
+					el('td', { textContent: ruleTxt }),
+					el('td', null, [el('span', { className: 'cd-badge cd-badge-active', textContent: chainTxt })]),
+					el('td', { className: 'cd-num', textContent: trafficTxt }),
+					el('td', null, [
+						el('button', {
+							type: 'button',
+							className: 'cd-btn cd-btn-danger cd-btn-sm',
+							textContent: '断开',
+							onClick: async () => {
+								if (!c.id) return;
+								const r = await api.clashApi('DELETE', '/connections/' + encodeURIComponent(c.id), '', '');
+								if (r && r.ok) {
+									showToast('已断开连接：' + host);
+									loadConnections(true);
+								} else {
+									showToast('断开连接失败');
+								}
+							}
+						})
+					])
+				]));
+			}
+			if (filtered.length > 100) {
+				refs.connTbody.appendChild(el('tr', null, [
+					el('td', { colSpan: '6', textContent: '仅显示流量最高的 100 条连接（共匹配 ' + filtered.length + ' 条），可通过上方搜索框缩小范围。' })
+				]));
+			}
+		};
+
+		const loadConnections = async (silent) => {
+			if (!state.status.running) {
+				renderConnectionsView();
+				return;
+			}
+			if (!silent) {
+				state.connectionsLoading = true;
+				state.connectionsError = '';
+				renderConnectionsView();
+			}
+			try {
+				const r = await api.clashApi('GET', '/connections', '', '');
+				if (r && r.ok && r.data) {
+					state.connections = r.data;
+					state.connectionsError = '';
+				} else {
+					state.connectionsError = '读取连接列表失败（HTTP ' + ((r && r.status) || 0) + '）';
+				}
+			} catch (err) {
+				state.connectionsError = (err && err.message) || '请求失败';
+			} finally {
+				state.connectionsLoading = false;
+				renderConnectionsView();
+			}
+		};
+
+		refs.connSection.appendChild(el('div', { className: 'cd-form-inline' }, [
+			refs.connFilterInput,
+			el('button', {
+				type: 'button',
+				className: 'cd-btn cd-btn-sand cd-btn-sm',
+				textContent: '刷新连接',
+				onClick: () => loadConnections(false)
+			}),
+			el('button', {
+				type: 'button',
+				className: 'cd-btn cd-btn-danger cd-btn-sm',
+				textContent: '断开全部连接',
+				onClick: async () => {
+					if (!window.confirm('确定要断开 Concord 当前所有活跃连接吗？')) return;
+					const r = await api.clashApi('DELETE', '/connections', '', '');
+					if (r && r.ok) {
+						showToast('已断开全部连接');
+						loadConnections(true);
+					} else {
+						showToast('断开全部连接失败');
+					}
+				}
+			})
+		]));
+		refs.connSection.appendChild(refs.connSummary);
+		refs.connSection.appendChild(refs.connStateWrap);
+		refs.connSection.appendChild(el('div', { className: 'cd-table-wrap' }, [
+			el('table', { className: 'cd-table' }, [
+				el('thead', null, [
+					el('tr', null, [
+						el('th', { textContent: '目标主机' }),
+						el('th', { textContent: '来源' }),
+						el('th', { textContent: '命中规则' }),
+						el('th', { textContent: '出站链路' }),
+						el('th', { textContent: '流量 (↑ / ↓)' }),
+						el('th', { textContent: '操作' })
+					])
+				]),
+				refs.connTbody
+			])
+		]));
+
 		panels.proxies = el('div', { className: 'cd-panel' + (state.tab === 'proxies' ? ' is-active' : '') }, [
 			el('section', { className: 'cd-card cd-card-stack' }, [
 				el('div', { className: 'cd-card-head' }, [
 					el('div', null, [
-						el('h2', { className: 'cd-card-title', textContent: '策略组与实时节点' }),
-						el('p', { className: 'cd-card-desc', textContent: '经由本机 ubus 安全访问 Concord 控制接口，不向局域网暴露密钥。' })
+						el('h2', { className: 'cd-card-title', textContent: '代理节点与实时连接' }),
+						el('p', { className: 'cd-card-desc', textContent: '经由本机 ubus 安全访问 Concord 控制接口，支持策略组切换、延迟测速与实时连接管理。' })
 					]),
 					refs.proxyModeChips
 				]),
+				refs.proxySubTabs,
 				refs.groupTabs,
-				refs.proxyBody
+				refs.proxyBody,
+				refs.connSection
 			])
 		]);
 
@@ -768,6 +978,7 @@ return view.extend({
 			custom_rules: toArray(uci.get('concord', 'shunt', 'custom_rule')),
 			dns_cn_policy: uci.get('concord', 'mixin', 'dns_cn_policy') !== '0',
 			dns_default: toArray(uci.get('concord', 'mixin', 'dns_default')),
+			dns_proxy_server: toArray(uci.get('concord', 'mixin', 'dns_proxy_server')),
 			dns_nameserver: toArray(uci.get('concord', 'mixin', 'dns_nameserver')),
 			dns_fallback: toArray(uci.get('concord', 'mixin', 'dns_fallback')),
 			fake_ip_filter: toArray(uci.get('concord', 'mixin', 'fake_ip_filter')),
@@ -1001,6 +1212,12 @@ return view.extend({
 			placeholder: '每行一个国内基础 DNS，例如：\n223.5.5.5\n119.29.29.29',
 			value: shuntDraft.dns_default.join('\n')
 		});
+		const taDnsProxyServer = el('textarea', {
+			className: 'cd-textarea cd-textarea-sm',
+			spellcheck: 'false',
+			placeholder: '用于解析节点自身域名（留空则复用 default-nameserver），例如：\n223.5.5.5\n119.29.29.29',
+			value: shuntDraft.dns_proxy_server.join('\n')
+		});
 		const taDnsFallback = el('textarea', {
 			className: 'cd-textarea cd-textarea-sm',
 			spellcheck: 'false',
@@ -1059,10 +1276,12 @@ return view.extend({
 			const ns = linesToArray(taDnsNameserver.value);
 			const fb = linesToArray(taDnsFallback.value);
 			const dd = linesToArray(taDnsDefault.value);
+			const ps = linesToArray(taDnsProxyServer.value);
 			const fi = linesToArray(taFakeIpFilter.value);
 			uci.set('concord', 'mixin', 'dns_nameserver', ns);
 			uci.set('concord', 'mixin', 'dns_fallback', fb);
 			uci.set('concord', 'mixin', 'dns_default', dd);
+			uci.set('concord', 'mixin', 'dns_proxy_server', ps);
 			uci.set('concord', 'mixin', 'fake_ip_filter', fi);
 
 			uci.set('concord', 'proxy', 'lan_acl_mode', shuntDraft.lan_acl_mode);
@@ -1205,6 +1424,10 @@ return view.extend({
 							taDnsDefault
 						]),
 						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: '节点域名专用 DNS (proxy-server-nameserver)' }),
+							taDnsProxyServer
+						]),
+						el('div', { className: 'cd-field-group' }, [
 							el('label', { className: 'cd-field-label', textContent: '海外防污染 DoH (fallback)' }),
 							taDnsFallback
 						]),
@@ -1311,12 +1534,38 @@ return view.extend({
 			const subs = state.profiles.subscriptions || [];
 			if (subs.length === 0) {
 				refs.subsTbody.appendChild(el('tr', null, [
-					el('td', { colSpan: '4', textContent: '暂无远程订阅，可在上方添加（支持按需手动更新，默认关闭自动更新）。' })
+					el('td', { colSpan: '5', textContent: '暂无远程订阅，可在上方添加（新增订阅默认关闭自动更新，可按订阅单独开启）。' })
 				]));
 			} else {
 				for (const s of subs) {
 					const key = 'subscription:' + s.id;
 					const isAct = active === key;
+					const autoSw = el('button', {
+						type: 'button',
+						role: 'switch',
+						className: 'cd-switch',
+						'aria-label': '自动更新 ' + s.name,
+						'aria-checked': s.auto_update ? 'true' : 'false',
+						onClick: async () => {
+							const next = !s.auto_update;
+							autoSw.disabled = true;
+							const r = await api.saveSubscription({
+								id: s.id,
+								name: s.name,
+								url: s.url,
+								user_agent: s.user_agent || 'clash.meta',
+								auto_update: next
+							});
+							autoSw.disabled = false;
+							if (r && r.ok) {
+								s.auto_update = next;
+								autoSw.setAttribute('aria-checked', next ? 'true' : 'false');
+								showToast((next ? '已开启' : '已关闭') + '订阅「' + s.name + '」的定时自动更新');
+							} else {
+								showToast('更新自动订阅开关失败');
+							}
+						}
+					});
 					refs.subsTbody.appendChild(el('tr', null, [
 						el('td', null, [
 							el('strong', { textContent: s.name }),
@@ -1324,6 +1573,7 @@ return view.extend({
 						]),
 						el('td', { className: 'cd-num', textContent: s.downloaded ? fmtBytes(s.size) : '未拉取' }),
 						el('td', { className: 'cd-num', textContent: s.updated_at || '从未更新' }),
+						el('td', null, [autoSw]),
 						el('td', null, [
 							el('div', { className: 'cd-chip-row' }, [
 								el('button', {
@@ -1441,6 +1691,12 @@ return view.extend({
 			renderProfilesTables();
 		};
 
+		const subCronInput = el('input', {
+			type: 'text',
+			className: 'cd-input cd-input-compact',
+			value: uci.get('concord', 'config', 'sub_auto_update_cron') || '30 3 * * *',
+			placeholder: '30 3 * * *'
+		});
 		const newLocalName = el('input', { type: 'text', className: 'cd-input cd-input-compact', placeholder: '新建文件名，如 local.yaml' });
 
 		panels.profiles = el('div', { className: 'cd-panel' + (state.tab === 'profiles' ? ' is-active' : '') }, [
@@ -1449,7 +1705,23 @@ return view.extend({
 					el('div', { className: 'cd-card-head' }, [
 						el('div', null, [
 							el('h2', { className: 'cd-card-title', textContent: '订阅管理' }),
-							el('p', { className: 'cd-card-desc', textContent: '支持所有 Clash YAML 订阅，默认不自动更新以兼容限时订阅链接，需要时可手动一键拉取。' })
+							el('p', { className: 'cd-card-desc', textContent: '新增订阅默认关闭自动更新以兼容限时链接；可在下方按订阅独立开关定时更新。' })
+						]),
+						el('div', { className: 'cd-chip-row' }, [
+							subCronInput,
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-sand cd-btn-sm',
+								textContent: '保存定时计划',
+								onClick: async () => {
+									const expr = subCronInput.value.trim() || '30 3 * * *';
+									uci.set('concord', 'config', 'sub_auto_update_cron', expr);
+									await uci.save();
+									await uci.apply();
+									if (state.status.running) await api.serviceAction('reload');
+									showToast('订阅自动更新 Cron 已保存：' + expr);
+								}
+							})
 						])
 					]),
 					el('div', { className: 'cd-form-inline' }, [
@@ -1491,6 +1763,7 @@ return view.extend({
 									el('th', { textContent: '订阅名称' }),
 									el('th', { textContent: '大小' }),
 									el('th', { textContent: '上次更新' }),
+									el('th', { textContent: '自动更新' }),
 									el('th', { textContent: '操作' })
 								])
 							]),
@@ -1603,6 +1876,10 @@ return view.extend({
 			ipv4_dns_hijack: uci.get('concord', 'proxy', 'ipv4_dns_hijack') !== '0',
 			ipv6_dns_hijack: uci.get('concord', 'proxy', 'ipv6_dns_hijack') !== '0',
 			drop_quic_443: uci.get('concord', 'proxy', 'drop_quic_443') !== '0',
+			fake_ip_ping_hijack: uci.get('concord', 'proxy', 'fake_ip_ping_hijack') !== '0',
+			common_ports_only: uci.get('concord', 'proxy', 'common_ports_only') === '1',
+			proxy_tcp_ports: uci.get('concord', 'proxy', 'proxy_tcp_ports') || '21 22 53 80 123 143 194 443 465 587 853 993 995 5222 8080 8443',
+			proxy_udp_ports: uci.get('concord', 'proxy', 'proxy_udp_ports') || '53 123 443 853 3478 5222 8443',
 			bypass_tailscale: uci.get('concord', 'proxy', 'bypass_tailscale') !== '0',
 			bypass_china_ip: uci.get('concord', 'proxy', 'bypass_china_ip') === '1',
 			bypass_udp_ports: uci.get('concord', 'proxy', 'bypass_udp_ports') || '41641 3478',
@@ -1613,8 +1890,16 @@ return view.extend({
 			tproxy_port: uci.get('concord', 'core', 'tproxy_port') || '7893',
 			mode: uci.get('concord', 'core', 'mode') || 'rule',
 			log_level: uci.get('concord', 'core', 'log_level') || 'warning',
+			tcp_concurrent: uci.get('concord', 'core', 'tcp_concurrent') !== '0',
+			unified_delay: uci.get('concord', 'core', 'unified_delay') !== '0',
+			memory_limit_mb: uci.get('concord', 'core', 'memory_limit_mb') || '192',
+			api_lan_access: uci.get('concord', 'core', 'api_lan_access') === '1',
 			jemalloc_low_rss: uci.get('concord', 'core', 'jemalloc_low_rss') !== '0',
 			mitm_enable: uci.get('concord', 'core', 'mitm_enable') === '1',
+			sniffer_enable: uci.get('concord', 'mixin', 'sniffer_enable') !== '0',
+			store_selected: uci.get('concord', 'mixin', 'store_selected') !== '0',
+			store_fake_ip: uci.get('concord', 'mixin', 'store_fake_ip') !== '0',
+			dns_fallback_filter: uci.get('concord', 'mixin', 'dns_fallback_filter') !== '0',
 			custom_mixin: uci.get('concord', 'mixin', 'custom_mixin') === '1'
 		};
 
@@ -1691,8 +1976,11 @@ return view.extend({
 		const corePathRow = makeInputRow('核心文件路径', '内存模式默认 /tmp/concord/concord，持久化模式默认 /usr/bin/concord', 'core_path', '/tmp/concord/concord');
 		const coreMirrorRow = makeInputRow('GitHub 下载镜像前缀', '可选，例如 https://ghfast.top（留空直连 GitHub）', 'core_mirror', 'https://ghfast.top');
 		const bypassUdpRow = makeInputRow('绕行 UDP 端口', '空格分隔，Tailscale 41641 与 STUN 3478 默认放行', 'bypass_udp_ports', '41641 3478');
+		const proxyTcpPortsRow = makeInputRow('常见代理 TCP 端口', '仅在开启“仅代理常见端口”时生效，空格分隔', 'proxy_tcp_ports', '21 22 53 80 443 8080 8443');
+		const proxyUdpPortsRow = makeInputRow('常见代理 UDP 端口', '仅在开启“仅代理常见端口”时生效，空格分隔', 'proxy_udp_ports', '53 123 443 853 3478 5222 8443');
 		const mixedPortRow = makeInputRow('混合代理端口 (HTTP/SOCKS5)', '供局域网设备直接指定代理', 'mixed_port', '7890');
 		const dnsPortRow = makeInputRow('Concord DNS 监听端口', 'nftables 将 LAN/路由器 53 端口重定向至此端口', 'dns_port', '1053');
+		const memoryLimitRow = makeInputRow('内存看门狗上限 (MB)', '启用 Concord --memory-watchdog 自动内存保护，填 0 关闭（489MB 推荐 192）', 'memory_limit_mb', '192');
 
 		const saveRoutingConfig = async (applyReload) => {
 			uci.set('concord', 'config', 'core_only', draft.core_only);
@@ -1709,6 +1997,10 @@ return view.extend({
 			uci.set('concord', 'proxy', 'ipv4_dns_hijack', draft.ipv4_dns_hijack ? '1' : '0');
 			uci.set('concord', 'proxy', 'ipv6_dns_hijack', draft.ipv6_dns_hijack ? '1' : '0');
 			uci.set('concord', 'proxy', 'drop_quic_443', draft.drop_quic_443 ? '1' : '0');
+			uci.set('concord', 'proxy', 'fake_ip_ping_hijack', draft.fake_ip_ping_hijack ? '1' : '0');
+			uci.set('concord', 'proxy', 'common_ports_only', draft.common_ports_only ? '1' : '0');
+			uci.set('concord', 'proxy', 'proxy_tcp_ports', draft.proxy_tcp_ports.trim());
+			uci.set('concord', 'proxy', 'proxy_udp_ports', draft.proxy_udp_ports.trim());
 			uci.set('concord', 'proxy', 'bypass_tailscale', draft.bypass_tailscale ? '1' : '0');
 			uci.set('concord', 'proxy', 'bypass_china_ip', draft.bypass_china_ip ? '1' : '0');
 			uci.set('concord', 'proxy', 'bypass_china_ip6', draft.bypass_china_ip ? '1' : '0');
@@ -1719,8 +2011,16 @@ return view.extend({
 			uci.set('concord', 'core', 'mixed_port', draft.mixed_port.trim() || '7890');
 			uci.set('concord', 'core', 'mode', draft.mode);
 			uci.set('concord', 'core', 'log_level', draft.log_level);
+			uci.set('concord', 'core', 'tcp_concurrent', draft.tcp_concurrent ? '1' : '0');
+			uci.set('concord', 'core', 'unified_delay', draft.unified_delay ? '1' : '0');
+			uci.set('concord', 'core', 'memory_limit_mb', String(Math.max(0, parseInt(draft.memory_limit_mb, 10) || 0)));
+			uci.set('concord', 'core', 'api_lan_access', draft.api_lan_access ? '1' : '0');
 			uci.set('concord', 'core', 'jemalloc_low_rss', draft.jemalloc_low_rss ? '1' : '0');
 			uci.set('concord', 'core', 'mitm_enable', draft.mitm_enable ? '1' : '0');
+			uci.set('concord', 'mixin', 'sniffer_enable', draft.sniffer_enable ? '1' : '0');
+			uci.set('concord', 'mixin', 'store_selected', draft.store_selected ? '1' : '0');
+			uci.set('concord', 'mixin', 'store_fake_ip', draft.store_fake_ip ? '1' : '0');
+			uci.set('concord', 'mixin', 'dns_fallback_filter', draft.dns_fallback_filter ? '1' : '0');
 			uci.set('concord', 'mixin', 'custom_mixin', draft.custom_mixin ? '1' : '0');
 
 			await uci.save();
@@ -1750,6 +2050,10 @@ return view.extend({
 						makeSwitchRow('IPv4 DNS 劫持', '将 IPv4 53 端口查询重定向至 Concord DNS', 'ipv4_dns_hijack'),
 						makeSwitchRow('IPv6 DNS 劫持', '将 IPv6 53 端口查询重定向至 Concord DNS', 'ipv6_dns_hijack'),
 						makeSwitchRow('拦截 QUIC (UDP 443)', '引导浏览器回退到 HTTP/2 TCP，提升流媒体稳定性', 'drop_quic_443'),
+						makeSwitchRow('Fake-IP Ping 劫持', '在 nftables 层响应 Fake-IP ICMP/ICMPv6 探测，避免 ping 返回不可达', 'fake_ip_ping_hijack'),
+						makeSwitchRow('仅代理常见端口（绕过 BT/PT）', '高端口 P2P/BT 流量直接绕过代理，降低路由器 CPU 与内存占用', 'common_ports_only'),
+						proxyTcpPortsRow.row,
+						proxyUdpPortsRow.row,
 						makeSwitchRow('自动放行 Tailscale', '绕过 100.64.0.0/10 及 UDP 41641、3478', 'bypass_tailscale'),
 						makeSwitchRow('nftables 绕过国内 IP', '在内核层直接跳过 China IPv4/IPv6 集合', 'bypass_china_ip'),
 						bypassUdpRow.row
@@ -1758,7 +2062,7 @@ return view.extend({
 
 				el('section', { className: 'cd-card' }, [
 					el('div', { className: 'cd-card-head' }, [
-						el('h2', { className: 'cd-card-title', textContent: '核心存储与内存调优' })
+						el('h2', { className: 'cd-card-title', textContent: '核心存储与 Mihomo 特性调优' })
 					]),
 					el('div', { className: 'cd-list' }, [
 						makePickerRow('核心存储位置', '33MB 小闪存强烈建议 tmpfs 内存运行', 'core_storage', 'core_storage', (v) => {
@@ -1772,6 +2076,14 @@ return view.extend({
 						makePickerRow('核心日志级别', '日常建议 warning 以减少写入', 'log_level', 'log_level'),
 						mixedPortRow.row,
 						dnsPortRow.row,
+						memoryLimitRow.row,
+						makeSwitchRow('TCP 并发建连 (tcp-concurrent)', '并发尝试解析出的多个 IP，自动采用最快握手连接', 'tcp_concurrent'),
+						makeSwitchRow('统一延迟测速 (unified-delay)', '消除握手开销差异，准确衡量节点真实响应延迟', 'unified_delay'),
+						makeSwitchRow('域名嗅探 (Sniffer HTTP/TLS/QUIC)', '从纯 IP 流量中嗅探真实域名，提升分流与流媒体解锁命中率', 'sniffer_enable'),
+						makeSwitchRow('记忆节点选择 (store-selected)', '重启后自动恢复各策略组上次手动选择的节点', 'store_selected'),
+						makeSwitchRow('持久化 Fake-IP 缓存 (store-fake-ip)', '重启后保留 Fake-IP 映射，防止长连接中断', 'store_fake_ip'),
+						makeSwitchRow('DNS 防污染回落过滤 (fallback-filter)', '结合 GeoIP CN 自动辨别国内解析，仅海外域名走 fallback DoH', 'dns_fallback_filter'),
+						makeSwitchRow('允许局域网外部面板访问 (0.0.0.0:9090)', '开启后可用 Zashboard / MetaCubeXD 等外部 Web 面板直连控制', 'api_lan_access'),
 						makeSwitchRow('jemalloc 低内存回收', '设置 _RJEM_MALLOC_CONF 及时归还空闲内存页', 'jemalloc_low_rss'),
 						makeSwitchRow('启用 SIGHUP 热重载', '更新规则或切换配置时不中断现有连接', 'fast_reload'),
 						makeSwitchRow('启用自定义 mixin.yaml', '自动合并 rules-prepend 直连/分流白名单', 'custom_mixin'),
@@ -1786,6 +2098,25 @@ return view.extend({
 						el('p', { className: 'cd-card-desc', textContent: '更新 China IP nftables 集合或 GeoSite/Country.mmdb 后即可保存并热重载。' })
 					]),
 					el('div', { className: 'cd-chip-row' }, [
+						el('button', {
+							type: 'button',
+							className: 'cd-btn cd-btn-sand',
+							textContent: '复制外部面板凭据',
+							onClick: async () => {
+								const listen = (state.status && state.status.api_listen) || '127.0.0.1:9090';
+								const port = (listen.split(':')[1]) || '9090';
+								const sec = (state.status && state.status.api_secret) || '';
+								const info = 'API: http://' + window.location.hostname + ':' + port + (sec ? (' | Secret: ' + sec) : '');
+								if (navigator.clipboard && navigator.clipboard.writeText) {
+									try {
+										await navigator.clipboard.writeText(info);
+										showToast((draft.api_lan_access ? '已复制外部面板凭据：' : '已复制（请先开启局域网访问开关）：') + info);
+										return;
+									} catch (e) {}
+								}
+								showToast(info);
+							}
+						}),
 						el('button', {
 							type: 'button',
 							className: 'cd-btn cd-btn-sand',
@@ -1917,12 +2248,20 @@ return view.extend({
 				refs.conflictBanner.hidden = true;
 			}
 
-			if (wasRunning !== running && state.tab === 'proxies') loadProxies();
+			if (wasRunning !== running && state.tab === 'proxies') {
+				if (state.proxiesView === 'connections') loadConnections(false);
+				else loadProxies();
+			}
 		};
 
 		const refreshStatus = async () => {
 			const st = await api.status().catch(() => null);
-			if (st) applyStatusToDom(st);
+			if (st) {
+				applyStatusToDom(st);
+				if (state.tab === 'proxies' && state.proxiesView === 'connections' && st.running) {
+					loadConnections(true);
+				}
+			}
 		};
 
 		// Assemble root

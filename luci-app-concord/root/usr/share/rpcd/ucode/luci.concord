@@ -146,6 +146,9 @@ const methods = {
 
 			const uci = cursor();
 			uci.load('concord');
+			const api_listen_raw = uci.get('concord', 'core', 'api_listen') || '127.0.0.1:9090';
+			const api_lan_access = uci.get('concord', 'core', 'api_lan_access') == '1';
+			const api_listen = api_lan_access ? replace(api_listen_raw, /^127\.0\.0\.1:/, '0.0.0.0:') : api_listen_raw;
 			return {
 				running: running,
 				pid: pid,
@@ -161,7 +164,10 @@ const methods = {
 				core_storage: uci.get('concord', 'config', 'core_storage') || 'tmpfs',
 				tcp_mode: uci.get('concord', 'proxy', 'tcp_mode') || 'redirect',
 				udp_mode: uci.get('concord', 'proxy', 'udp_mode') || 'tproxy',
-				mode: uci.get('concord', 'core', 'mode') || 'rule'
+				mode: uci.get('concord', 'core', 'mode') || 'rule',
+				api_listen: api_listen,
+				api_lan_access: api_lan_access,
+				api_secret: uci.get('concord', 'core', 'api_secret') || ''
 			};
 		}
 	},
@@ -330,6 +336,7 @@ const methods = {
 			uci.set('concord', sid, 'user_agent', req.args?.user_agent || 'clash.meta');
 			uci.set('concord', sid, 'auto_update', req.args?.auto_update ? '1' : '0');
 			uci.commit('concord');
+			system(['/etc/init.d/concord', 'sync_cron']);
 			return { ok: true, id: sid };
 		}
 	},
@@ -355,6 +362,7 @@ const methods = {
 			uci.delete('concord', sid);
 			uci.commit('concord');
 			unlink(`${SUBS_DIR}/${sid}.yaml`);
+			system(['/etc/init.d/concord', 'sync_cron']);
 			return { ok: true };
 		}
 	},

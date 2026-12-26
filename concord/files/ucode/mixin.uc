@@ -38,12 +38,16 @@ const log_level = uci.get('concord', 'core', 'log_level') || 'warning';
 const mode = uci.get('concord', 'core', 'mode') || 'rule';
 const ipv6 = uci_bool(uci.get('concord', 'core', 'ipv6'), true);
 const allow_lan = uci_bool(uci.get('concord', 'core', 'allow_lan'), true);
+const tcp_concurrent = uci_bool(uci.get('concord', 'core', 'tcp_concurrent'), true);
+const unified_delay = uci_bool(uci.get('concord', 'core', 'unified_delay'), true);
 const mixed_port = uci_int(uci.get('concord', 'core', 'mixed_port'), 7890);
 const redir_port = uci_int(uci.get('concord', 'core', 'redir_port'), 7892);
 const tproxy_port = uci_int(uci.get('concord', 'core', 'tproxy_port'), 7893);
 const dns_port = uci_int(uci.get('concord', 'core', 'dns_port'), 1053);
 const dns_mode = uci.get('concord', 'core', 'dns_mode') || 'fake-ip';
-const api_listen = uci.get('concord', 'core', 'api_listen') || '127.0.0.1:9090';
+const api_listen_raw = uci.get('concord', 'core', 'api_listen') || '127.0.0.1:9090';
+const api_lan_access = uci_bool(uci.get('concord', 'core', 'api_lan_access'), false);
+const api_listen = api_lan_access ? replace(api_listen_raw, /^127\.0\.0\.1:/, '0.0.0.0:') : api_listen_raw;
 const api_secret = uci.get('concord', 'core', 'api_secret') || '';
 const routing_mark = uci_int(uci.get('concord', 'core', 'routing_mark'), 354);
 const tun_device = uci.get('concord', 'core', 'tun_device') || 'concord0';
@@ -57,10 +61,15 @@ const udp_mode = uci.get('concord', 'proxy', 'udp_mode') || 'tproxy';
 
 const overwrite_dns = uci_bool(uci.get('concord', 'mixin', 'overwrite_dns'), true);
 const dns_cn_policy = uci_bool(uci.get('concord', 'mixin', 'dns_cn_policy'), true);
+const dns_fallback_filter = uci_bool(uci.get('concord', 'mixin', 'dns_fallback_filter'), true);
+const sniffer_enable = uci_bool(uci.get('concord', 'mixin', 'sniffer_enable'), true);
+const store_selected = uci_bool(uci.get('concord', 'mixin', 'store_selected'), true);
+const store_fake_ip = uci_bool(uci.get('concord', 'mixin', 'store_fake_ip'), true);
 const custom_mixin = uci_bool(uci.get('concord', 'mixin', 'custom_mixin'), false);
 const fake_ip_range = uci.get('concord', 'mixin', 'fake_ip_range') || '198.18.0.1/16';
 const fake_ip6_range = uci.get('concord', 'mixin', 'fake_ip6_range') || 'fc00::/18';
 const dns_default = uci_array(uci.get('concord', 'mixin', 'dns_default'));
+const dns_proxy_server = uci_array(uci.get('concord', 'mixin', 'dns_proxy_server'));
 const dns_nameserver = uci_array(uci.get('concord', 'mixin', 'dns_nameserver'));
 const dns_fallback = uci_array(uci.get('concord', 'mixin', 'dns_fallback'));
 const fake_ip_filter = uci_array(uci.get('concord', 'mixin', 'fake_ip_filter'));
@@ -362,9 +371,13 @@ const replaceKeys = {
 	'mode': true,
 	'log-level': true,
 	'ipv6': true,
+	'tcp-concurrent': true,
+	'unified-delay': true,
 	'external-controller': true,
 	'secret': true,
 	'routing-mark': true,
+	'profile': true,
+	'sniffer': true,
 	'tun': true
 };
 
@@ -455,12 +468,41 @@ push(hdr, `bind-address: ${allow_lan ? '"*"' : '"127.0.0.1"'}`);
 push(hdr, `mode: ${yaml_quote(mode)}`);
 push(hdr, `log-level: ${yaml_quote(log_level)}`);
 push(hdr, `ipv6: ${ipv6 ? 'true' : 'false'}`);
+push(hdr, `tcp-concurrent: ${tcp_concurrent ? 'true' : 'false'}`);
+push(hdr, `unified-delay: ${unified_delay ? 'true' : 'false'}`);
 push(hdr, `external-controller: ${yaml_quote(api_listen)}`);
 if (length(api_secret) > 0) {
 	push(hdr, `secret: ${yaml_quote(api_secret)}`);
 }
 if (!core_only && proxy_enabled && routing_mark > 0) {
 	push(hdr, `routing-mark: ${routing_mark}`);
+}
+
+push(hdr, 'profile:');
+push(hdr, `  store-selected: ${store_selected ? 'true' : 'false'}`);
+push(hdr, `  store-fake-ip: ${store_fake_ip ? 'true' : 'false'}`);
+
+if (sniffer_enable) {
+	push(hdr, 'sniffer:');
+	push(hdr, '  enable: true');
+	push(hdr, '  force-dns-mapping: true');
+	push(hdr, '  parse-pure-ip: true');
+	push(hdr, '  override-destination: true');
+	push(hdr, '  sniff:');
+	push(hdr, '    HTTP:');
+	push(hdr, '      ports: [80, 8080-8880]');
+	push(hdr, '      override-destination: true');
+	push(hdr, '    TLS:');
+	push(hdr, '      ports: [443, 8443]');
+	push(hdr, '    QUIC:');
+	push(hdr, '      ports: [443, 8443]');
+	push(hdr, '  skip-domain:');
+	push(hdr, '    - "Mijia Cloud"');
+	push(hdr, '    - "+.push.apple.com"');
+	push(hdr, '    - "+.ts.net"');
+} else {
+	push(hdr, 'sniffer:');
+	push(hdr, '  enable: false');
 }
 
 if (use_tun) {
@@ -502,6 +544,13 @@ if (overwrite_dns) {
 			push(hdr, `    - ${yaml_quote(d)}`);
 		}
 	}
+	const psn = length(dns_proxy_server) > 0 ? dns_proxy_server : dns_default;
+	if (length(psn) > 0) {
+		push(hdr, '  proxy-server-nameserver:');
+		for (let p in psn) {
+			push(hdr, `    - ${yaml_quote(p)}`);
+		}
+	}
 	if (length(dns_nameserver) > 0) {
 		push(hdr, '  nameserver:');
 		for (let n in dns_nameserver) {
@@ -512,6 +561,14 @@ if (overwrite_dns) {
 		push(hdr, '  fallback:');
 		for (let fb in dns_fallback) {
 			push(hdr, `    - ${yaml_quote(fb)}`);
+		}
+		if (dns_fallback_filter) {
+			push(hdr, '  fallback-filter:');
+			push(hdr, '    geoip: true');
+			push(hdr, '    geoip-code: CN');
+			push(hdr, '    ipcidr:');
+			push(hdr, '      - 240.0.0.0/4');
+			push(hdr, '      - 0.0.0.0/32');
 		}
 	}
 	if (dns_cn_policy && length(dns_nameserver) > 0) {

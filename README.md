@@ -67,21 +67,24 @@ make package/feeds/concord/luci-app-concord/compile V=s -j$(nproc)
 
 ## 二、核心特性
 
-1. **零 `yq` 依赖的纯 `ucode` 分流引擎**
+1. **零 `yq` 依赖的纯 `ucode` 分流与 Mihomo 特性引擎**
    - 直接使用 ImmortalWrt 25.12 内置的 `ucode` + `utpl` + `rpcd-mod-ucode`，不引入额外的 Go `yq`。
-   - [mixin.uc](concord/files/ucode/mixin.uc) 支持可视化 **场景分流策略**（AIGC、流媒体、Google、Telegram、广告拦截、国内直连、默认兜底）、**直连/代理白名单**、**自定义分流规则** 与 **DNS 分流（`geosite:cn`）**，自动匹配上游订阅 YAML 缩进并完整保留 `proxies` / `proxy-groups` / `smart` 组。
+   - [mixin.uc](concord/files/ucode/mixin.uc) 支持可视化 **场景分流策略**（AIGC、流媒体、Google、Telegram、广告拦截、国内直连、默认兜底）、**直连/代理白名单**、**自定义分流规则**，并完整注入 OpenClash / Mihomo 经典优化项：
+     - **域名嗅探 (`sniffer`)**：HTTP / TLS / QUIC 端口嗅探 + `force-dns-mapping` + `parse-pure-ip`，自动跳过 `Mijia Cloud`、`+.push.apple.com`、`+.ts.net`。
+     - **状态持久化 (`profile`)**：`store-selected`（重启记忆手动所选节点）与 `store-fake-ip`（重启保留 Fake-IP 缓存不断流）。
+     - **性能与 DNS 防污染**：`tcp-concurrent` 并发建连、`unified-delay` 统一延迟测速、`proxy-server-nameserver` 节点域名专用 DNS、以及 `fallback-filter`（`geoip: true, geoip-code: CN`）防污染回落过滤。
    - 启动前自动预拉取 `Country.mmdb` 与 `GeoSite.dat`，执行 `concord -t -c` 预检，等待控制端口就绪后再挂载 `nftables`，并支持 `SIGHUP` 热重载。
-2. **小闪存路由器双模式核心管理（MT7981 专属优化）**
+2. **小闪存路由器双模式核心管理与内存守护（MT7981 专属优化）**
    - **内存模式 (`tmpfs`, 默认)**：核心存放于 `/tmp/concord/concord`，零占用 `/overlay`，官方源下载强制 SHA256 校验与安全解包。
    - **持久化模式 (`/usr/bin/concord`)**：配合可选 `concord-core` 包或 [build-concord-lite.yml](.github/workflows/build-concord-lite.yml)（4 KiB 页面 jemalloc + UPX）使用。
-   - 内置 `_RJEM_MALLOC_CONF=narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false` 及时归还空闲内存页。
+   - 内置 `_RJEM_MALLOC_CONF=narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false` 与 `--memory-watchdog --memory-limit`（默认 192 MB，可调/可关）双重内存保护。
 3. **原生 `firewall4` / `nftables` 双栈透明代理与局域网设备控制**
    - 独立表 `table inet concord`，与 `fw4`、`miniupnpd`、`flow_offloading=0` 完全兼容。
    - 支持 **Redirect + TProxy（默认推荐）**、**Full TProxy**、**TUN（Rust 用户态 BBR 栈）** 及 **Core-Only（仅核心模式）**。
-   - 默认放行保留网段、Tailscale `100.64.0.0/10` 与 UDP `41641 / 3478`，支持可选拦截 QUIC (UDP 443)、国内 IP 绕行及按局域网设备 IP/MAC 精确控制（fail-closed）。
+   - 内置 **Fake-IP Ping 劫持**（ICMP / ICMPv6 echo-request 重定向）与可选 **仅代理常见端口（绕过 BT/PT 高端口）**，默认放行保留网段、Tailscale `100.64.0.0/10` 与 UDP `41641 / 3478`，支持可选拦截 QUIC (UDP 443)、国内 IP 绕行及按局域网设备 IP/MAC 精确控制（fail-closed）。
 4. **Caramel Mochi + Hallmark 规范 LuCI 控制台**
-   - 6 大工作区：**总览 · 代理节点 · 分流规则 · 配置订阅 · 透明路由 · 日志诊断**。
-   - 温暖焦糖奶油画布（支持浅/深色切换）、零原生 `<select>`（液态毛玻璃 Picker Sheet）、零闪烁原地 diff 轮询、通过本机 `ubus` 桥接 Concord Clash REST API。
+   - 6 大工作区：**总览 · 代理节点（含实时连接监控与一键断连） · 分流规则 · 配置订阅（按订阅独立开关定时更新） · 透明路由 · 日志诊断**。
+   - 温暖焦糖奶油画布（支持浅/深色切换）、零原生 `<select>`（液态毛玻璃 Picker Sheet）、零闪烁原地 diff 轮询、通过本机 `ubus` 桥接 Concord Clash REST API，并支持按需开启局域网外部面板访问（Zashboard / MetaCubeXD）与一键复制连接凭据。
 
 ---
 

@@ -7,6 +7,8 @@ USE_PROCD=1
 . "$IPKG_INSTROOT/etc/concord/scripts/include.sh"
 
 extra_command 'update_subscription' 'Update subscription by UCI section id'
+extra_command 'update_auto_subscriptions' 'Update all subscriptions with auto_update=1'
+extra_command 'sync_cron' 'Synchronize Concord cron entries'
 extra_command 'test_profile' 'Validate current runtime profile with concord -t'
 extra_command 'clear_logs' 'Clear application and core logs'
 extra_command 'download_core' 'Download or update Concord binary'
@@ -27,6 +29,7 @@ is_safe_core_path() {
 hijack_state_signature() {
 	local proxy_enabled tcp_mode udp_mode core_only tun_device lan_acl_mode ipv4_proxy ipv6_proxy dns_mode fake_ip6_range routing_mark
 	local tproxy_fw_mark tproxy_fw_mask tun_fw_mark tun_fw_mask tproxy_rule_pref tun_rule_pref tproxy_route_table tun_route_table dummy_device
+	local api_lan_access memory_limit_mb jemalloc_low_rss
 	config_get_bool proxy_enabled "proxy" "enabled" 1
 	config_get tcp_mode "proxy" "tcp_mode" "redirect"
 	config_get udp_mode "proxy" "udp_mode" "tproxy"
@@ -47,11 +50,15 @@ hijack_state_signature() {
 	config_get tproxy_route_table "routing" "tproxy_route_table" "160"
 	config_get tun_route_table "routing" "tun_route_table" "161"
 	config_get dummy_device "routing" "dummy_device" "concord-dummy"
-	printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+	config_get_bool api_lan_access "core" "api_lan_access" 0
+	config_get memory_limit_mb "core" "memory_limit_mb" "192"
+	config_get_bool jemalloc_low_rss "core" "jemalloc_low_rss" 1
+	printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
 		"$proxy_enabled" "$tcp_mode" "$udp_mode" "$core_only" "$tun_device" "$routing_mark" "$lan_acl_mode" \
 		"$ipv4_proxy" "$ipv6_proxy" "$dns_mode" "$fake_ip6_range" \
 		"$tproxy_fw_mark" "$tproxy_fw_mask" "$tun_fw_mark" "$tun_fw_mask" \
-		"$tproxy_rule_pref" "$tun_rule_pref" "$tproxy_route_table" "$tun_route_table" "$dummy_device"
+		"$tproxy_rule_pref" "$tun_rule_pref" "$tproxy_route_table" "$tun_route_table" "$dummy_device" \
+		"$api_lan_access" "$memory_limit_mb" "$jemalloc_low_rss"
 }
 
 boot_func() {
@@ -104,6 +111,62 @@ update_subscription() {
 	rm -f "$tmp"
 	concord_log "Subscription" "Failed to update '${section}'."
 	return 1
+}
+
+update_auto_subscriptions() {
+	concord_prepare_dirs
+	config_load concord
+	local active updated_active=0
+	config_get active "config" "profile" ""
+
+	_upd_cb() {
+		local sec="$1"
+		local auto_u
+		config_get_bool auto_u "$sec" "auto_update" 0
+		if [ "$auto_u" = 1 ]; then
+			if update_subscription "$sec"; then
+				[ "$active" = "subscription:${sec}" ] && updated_active=1
+			fi
+		fi
+	}
+	config_foreach _upd_cb subscription
+
+	if [ "$updated_active" = 1 ]; then
+		concord_log "Subscription" "Active subscription updated; reloading Concord..."
+		reload_service
+	fi
+}
+
+sync_cron() {
+	config_load concord
+	local cron_changed=0
+	if [ -f /etc/crontabs/root ] && grep -q "#concord-cron" /etc/crontabs/root; then
+		sed -i '/#concord-cron/d' /etc/crontabs/root 2>/dev/null || true
+		cron_changed=1
+	fi
+	local sched_restart sched_cron sub_cron has_auto_sub=0
+	config_get_bool sched_restart "config" "scheduled_restart" 0
+	config_get sched_cron "config" "scheduled_restart_cron" "0 4 * * *"
+	config_get sub_cron "config" "sub_auto_update_cron" "30 3 * * *"
+	_check_auto_sub() {
+		local au
+		config_get_bool au "$1" "auto_update" 0
+		[ "$au" = 1 ] && has_auto_sub=1
+	}
+	config_foreach _check_auto_sub subscription
+	if [ "$sched_restart" = 1 ] && [ -n "$sched_cron" ]; then
+		[ -s /etc/crontabs/root ] && [ -n "$(tail -c 1 /etc/crontabs/root 2>/dev/null | tr -d '\n')" ] && echo '' >> /etc/crontabs/root
+		echo "${sched_cron} /etc/init.d/concord restart #concord-cron" >> /etc/crontabs/root
+		cron_changed=1
+	fi
+	if [ "$has_auto_sub" = 1 ] && [ -n "$sub_cron" ]; then
+		[ -s /etc/crontabs/root ] && [ -n "$(tail -c 1 /etc/crontabs/root 2>/dev/null | tr -d '\n')" ] && echo '' >> /etc/crontabs/root
+		echo "${sub_cron} /etc/init.d/concord update_auto_subscriptions #concord-cron" >> /etc/crontabs/root
+		cron_changed=1
+	fi
+	if [ "$cron_changed" = 1 ]; then
+		/etc/init.d/cron reload 2>/dev/null || true
+	fi
 }
 
 download_core() {
@@ -232,12 +295,16 @@ start_service() {
 		concord_log "Profile" "Validation passed."
 	fi
 
-	local jemalloc_low_rss
+	local jemalloc_low_rss mem_limit_mb mem_args=""
 	config_get_bool jemalloc_low_rss "core" "jemalloc_low_rss" 1
+	config_get mem_limit_mb "core" "memory_limit_mb" "192"
+	if [ -n "$mem_limit_mb" ] && [ "$mem_limit_mb" -ge 32 ] 2>/dev/null; then
+		mem_args="--memory-watchdog --memory-limit $((mem_limit_mb * 1048576))"
+	fi
 
-	concord_log "Core" "Starting Concord (${bin})..."
+	concord_log "Core" "Starting Concord (${bin}${mem_args:+ $mem_args})..."
 	procd_open_instance concord
-	procd_set_param command /bin/sh -c "exec \"$bin\" run -d \"$RUN_HOME_DIR\" -c \"$RUN_PROFILE_PATH\" >> \"$CORE_LOG_PATH\" 2>&1"
+	procd_set_param command /bin/sh -c "exec \"$bin\" run -d \"$RUN_HOME_DIR\" -c \"$RUN_PROFILE_PATH\" $mem_args >> \"$CORE_LOG_PATH\" 2>&1"
 	procd_set_param file "$RUN_PROFILE_PATH"
 	if [ "$fast_reload" = 1 ]; then
 		procd_set_param reload_signal HUP
@@ -251,18 +318,8 @@ start_service() {
 	fi
 	procd_close_instance
 
-	# Manage scheduled restart cron cleanly
-	if [ -f /etc/crontabs/root ] && grep -q "#concord-cron" /etc/crontabs/root; then
-		sed -i '/#concord-cron/d' /etc/crontabs/root 2>/dev/null || true
-	fi
-	local sched_restart sched_cron
-	config_get_bool sched_restart "config" "scheduled_restart" 0
-	config_get sched_cron "config" "scheduled_restart_cron" "0 4 * * *"
-	if [ "$sched_restart" = 1 ] && [ -n "$sched_cron" ]; then
-		[ -s /etc/crontabs/root ] && [ -n "$(tail -c 1 /etc/crontabs/root 2>/dev/null | tr -d '\n')" ] && echo '' >> /etc/crontabs/root
-		echo "${sched_cron} /etc/init.d/concord restart #concord-cron" >> /etc/crontabs/root
-		/etc/init.d/cron reload 2>/dev/null || true
-	fi
+	# Manage scheduled restart & auto-subscription crons cleanly
+	sync_cron
 
 	touch "$STARTED_FLAG_PATH"
 }
@@ -489,6 +546,7 @@ reload_service() {
 			# Refresh nftables rules in case routing options changed
 			nft delete table inet concord 2>/dev/null || true
 			if utpl -S "$HIJACK_UT" | nft -f -; then
+				sync_cron
 				concord_log "App" "Fast reloaded via SIGHUP."
 				return 0
 			fi
