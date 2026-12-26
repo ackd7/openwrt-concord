@@ -109,6 +109,7 @@ cmd_download() {
 		# Extract exact .tar.gz URL and SHA256SUMS URL via ucode
 		eval "$(printf '%s' "$meta" | ucode -e '
 			import { stdin } from "fs";
+			function sq(s) { return "'"'"'" + replace("" + (s || ""), "'"'"'", "'"'"'\\'"'"''"'"'") + "'"'"'"; }
 			const d = json(stdin.read("all"));
 			const target = ARGV[0];
 			let tarUrl = "", binUrl = "", shaUrl = "", asset = "";
@@ -119,7 +120,7 @@ cmd_download() {
 					else if (!binUrl) { binUrl = a.browser_download_url; }
 				}
 			}
-			printf("tag=%q\ndl_url=%q\nsha_url=%q\nasset_name=%q\n", d.tag_name || "", tarUrl || binUrl, shaUrl, asset);
+			printf("tag=%s\ndl_url=%s\nsha_url=%s\nasset_name=%s\n", sq(d.tag_name), sq(tarUrl || binUrl), sq(shaUrl), sq(asset));
 		' "$target" 2>/dev/null || true)"
 
 		if [ -z "$dl_url" ]; then
