@@ -37,6 +37,7 @@ define Package/concord/install
 	$(INSTALL_DIR) $(1)/etc/concord/nftables
 	$(INSTALL_DIR) $(1)/etc/concord/profiles
 	$(INSTALL_DIR) $(1)/etc/concord/subscriptions
+	$(INSTALL_DIR) $(1)/etc/concord/geodata
 	$(INSTALL_DIR) $(1)/etc/concord/run
 
 	$(INSTALL_DATA) $(CURDIR)/files/mixin.yaml $(1)/etc/concord/mixin.yaml

@@ -110,6 +110,14 @@ update_geodata() {
 			rc=1
 		fi
 	done
+	# Persist successful downloads to /etc/concord/geodata when /overlay has
+	# at least 16 MiB free (concord_geodata_persist_file checks the threshold);
+	# otherwise keep RAM-only copies in $RUN_HOME_DIR and continue normally.
+	for f in Country.mmdb GeoSite.dat; do
+		if [ -s "$target_dir/$f" ]; then
+			concord_geodata_persist_file "$target_dir/$f" "$f" || true
+		fi
+	done
 	concord_log "GeoData" "GeoData update finished (rc=${rc})."
 	return "$rc"
 }

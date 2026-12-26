@@ -270,6 +270,9 @@ prepare_runtime_profile() {
 
 start_service() {
 	concord_prepare_dirs
+	# Restore persistent /etc/concord/geodata GeoData into the tmpfs run home
+	# before checking whether the pre-fetch is needed (no download on a hit).
+	concord_geodata_sync_to_run || true
 	concord_trim_logs
 	config_load concord
 

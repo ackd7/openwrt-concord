@@ -2,3 +2,4 @@
 /etc/concord/mixin.yaml
 /etc/concord/profiles/
 /etc/concord/subscriptions/
+/etc/concord/geodata/

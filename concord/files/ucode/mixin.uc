@@ -58,6 +58,8 @@ const mitm_script_memory_mb = uci_int(uci.get('concord', 'core', 'mitm_script_me
 const proxy_enabled = uci_bool(uci.get('concord', 'proxy', 'enabled'), true);
 const tcp_mode = uci.get('concord', 'proxy', 'tcp_mode') || 'redirect';
 const udp_mode = uci.get('concord', 'proxy', 'udp_mode') || 'tproxy';
+const bypass_china_ip = uci_bool(uci.get('concord', 'proxy', 'bypass_china_ip'), false);
+const bypass_china_ip6 = uci_bool(uci.get('concord', 'proxy', 'bypass_china_ip6'), false);
 
 const overwrite_dns = uci_bool(uci.get('concord', 'mixin', 'overwrite_dns'), true);
 const dns_cn_policy = uci_bool(uci.get('concord', 'mixin', 'dns_cn_policy'), true);
@@ -125,7 +127,6 @@ for (let i = 0; i < length(lines); i++) {
 
 const seenGeneratedRules = {};
 const emittedRuleLines = {};
-const existingRuleLines = {};
 
 function trimRule(s) {
 	return trim('' + (s ?? ''));
@@ -197,34 +198,23 @@ function addGeneratedRule(list, rule) {
 	push(list, r);
 }
 
-function emitRuleLines(dest, rules, indent, skipExisting) {
+function addFakeIpFilterEntry(list, seen, value) {
+	const v = trim('' + (value ?? ''));
+	if (length(v) == 0) return;
+	const k = lc(v);
+	if (seen[k]) return;
+	seen[k] = true;
+	push(list, v);
+}
+
+function emitRuleLines(dest, rules, indent) {
 	for (let r in rules) {
 		const v = trimRule(stripRuleControl(r));
 		const k = lc(v);
 		if (length(v) == 0) continue;
-		if (skipExisting && existingRuleLines[k]) continue;
 		if (emittedRuleLines[k]) continue;
 		emittedRuleLines[k] = true;
 		push(dest, `${indent}- ${v}`);
-	}
-}
-
-let rulesScan = false;
-for (let i = 0; i < length(lines); i++) {
-	const sl = lines[i];
-	const skm = match(sl, /^([A-Za-z0-9_-]+)[ \t]*:/);
-	if (skm) {
-		rulesScan = skm[1] == 'rules';
-		if (rulesScan) {
-			const rest = trim(substr(sl, length(skm[0])));
-			for (let r in parseInlineRuleList(rest)) existingRuleLines[lc(r)] = true;
-		}
-		continue;
-	}
-	if (rulesScan) {
-		const srm = match(sl, /^[ \t]*-[ \t]+(.+)$/);
-		if (srm) existingRuleLines[lc(trimRule(stripRuleControl(srm[1])))] = true;
-		else if (trim(sl) != '' && !match(sl, /^[ \t]*#/)) rulesScan = false;
 	}
 }
 
@@ -397,12 +387,14 @@ if (overrideAllRules) {
 const kept = [];
 let skipping = false;
 let insertedRules = false;
+let inSourceRules = false;
 
 for (let i = 0; i < length(lines); i++) {
 	const line = lines[i];
 	const km = match(line, /^([A-Za-z0-9_-]+)[ \t]*:/);
 	if (km) {
 		const k = km[1];
+		inSourceRules = false;
 		if (replaceKeys[k]) {
 			skipping = true;
 			continue;
@@ -424,15 +416,22 @@ for (let i = 0; i < length(lines); i++) {
 			} else {
 				// Normalize inline forms (rules: [] / rules: null / rules: [...]) to a block list
 				push(kept, 'rules:');
+				emitRuleLines(kept, mixinPrepend, ruleIndent);
+				emitRuleLines(kept, generatedPrepend, ruleIndent);
 				for (let r in parseInlineRuleList(inlineRaw)) {
-					const rk = lc(r);
+					const rv = trimRule(stripRuleControl(r));
+					const rk = lc(rv);
 					if (emittedRuleLines[rk]) continue;
 					emittedRuleLines[rk] = true;
-					push(kept, `${ruleIndent}- ${r}`);
+					push(kept, `${ruleIndent}- ${rv}`);
 				}
 			}
-			emitRuleLines(kept, mixinPrepend, ruleIndent, true);
-			emitRuleLines(kept, generatedPrepend, ruleIndent, true);
+			if (inlineRaw == '') {
+				// Prepend rules go first; duplicated original rules are removed below.
+				emitRuleLines(kept, mixinPrepend, ruleIndent);
+				emitRuleLines(kept, generatedPrepend, ruleIndent);
+				inSourceRules = true;
+			}
 			insertedRules = true;
 			continue;
 		}
@@ -445,6 +444,18 @@ for (let i = 0; i < length(lines); i++) {
 		}
 		skipping = false;
 	}
+	if (inSourceRules) {
+		const sr = match(line, /^([ \t]*)-[ \t]+(.+)$/);
+		if (sr) {
+			const sv = trimRule(stripRuleControl(sr[2]));
+			const sk = lc(sv);
+			if (emittedRuleLines[sk]) continue;
+			emittedRuleLines[sk] = true;
+			push(kept, line);
+			continue;
+		}
+		if (trim(line) != '' && !match(line, /^[ \t]*#/)) inSourceRules = false;
+	}
 	push(kept, line);
 }
 
@@ -452,9 +463,9 @@ for (let i = 0; i < length(lines); i++) {
 if (overrideAllRules || (!insertedRules && (length(mixinPrepend) > 0 || length(generatedPrepend) > 0))) {
 	push(kept, '');
 	push(kept, 'rules:');
-	emitRuleLines(kept, mixinPrepend, '  ', !overrideAllRules);
-	emitRuleLines(kept, generatedPrepend, '  ', !overrideAllRules);
-	emitRuleLines(kept, generatedTail, '  ', !overrideAllRules);
+	emitRuleLines(kept, mixinPrepend, '  ');
+	emitRuleLines(kept, generatedPrepend, '  ');
+	emitRuleLines(kept, generatedTail, '  ');
 	if (!overrideAllRules) {
 		const fallbackDef = firstGroup != '' ? firstGroup : 'DIRECT';
 		push(kept, `  - MATCH,${fallbackDef}`);
@@ -524,6 +535,28 @@ if (use_tun) {
 	push(hdr, '  enable: false');
 }
 
+// In fake-ip mode, domestic destinations that take the DIRECT path must get
+// their real IPs.  Otherwise they receive a 198.18.0.0/16 (or fc00::/18) fake IP
+// and can never match nftables' @china_ip/@china_ip6 sets (the nft bypass is
+// by real destination).  The core accepts geosite: entries in the normal
+// fake-ip-filter list (verified with concord -t and live DNS), so append
+// geosite:cn and the pure-domain entries from shunt.direct_domains to the UCI
+// filter (case-insensitive dedupe; also add +.<domain> for its subdomains).
+const fakeIpFilterOut = [];
+const fakeIpFilterSeen = {};
+for (let f in fake_ip_filter) addFakeIpFilterEntry(fakeIpFilterOut, fakeIpFilterSeen, f);
+if (overwrite_dns && dns_mode == 'fake-ip'
+		&& (bypass_china_ip || bypass_china_ip6 || (shunt_enabled && lc(route_cn) == 'direct'))) {
+	addFakeIpFilterEntry(fakeIpFilterOut, fakeIpFilterSeen, 'geosite:cn');
+	for (let d in direct_domains) {
+		const cd = trim(d);
+		if (length(cd) == 0 || index(cd, ',') >= 0 || index(cd, ' ') >= 0 || index(cd, '\t') >= 0) continue;
+		addFakeIpFilterEntry(fakeIpFilterOut, fakeIpFilterSeen, cd);
+		if (index(cd, '*') < 0 && index(cd, '+') < 0)
+			addFakeIpFilterEntry(fakeIpFilterOut, fakeIpFilterSeen, `+.${cd}`);
+	}
+}
+
 if (overwrite_dns) {
 	push(hdr, 'dns:');
 	push(hdr, '  enable: true');
@@ -535,9 +568,9 @@ if (overwrite_dns) {
 		if (ipv6 && length(fake_ip6_range) > 0) {
 			push(hdr, `  fake-ip-range6: ${yaml_quote(fake_ip6_range)}`);
 		}
-		if (length(fake_ip_filter) > 0) {
+		if (length(fakeIpFilterOut) > 0) {
 			push(hdr, '  fake-ip-filter:');
-			for (let f in fake_ip_filter) {
+			for (let f in fakeIpFilterOut) {
 				push(hdr, `    - ${yaml_quote(f)}`);
 			}
 		}

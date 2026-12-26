@@ -302,10 +302,10 @@ table inet concord {
 		ip daddr @reserved_ip {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
 		ip6 daddr @reserved_ip6 {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
 		{% if (has_cn4): %}
-		ip daddr @china_ip return
+		ip daddr @china_ip counter return
 		{% endif %}
 		{% if (has_cn6): %}
-		ip6 daddr @china_ip6 return
+		ip6 daddr @china_ip6 counter return
 		{% endif %}
 		{% if (common_ports_only && length(proxy_tcp_ports) > 0): %}
 		{% if (ipv4_proxy): %}
@@ -361,10 +361,10 @@ table inet concord {
 		ip daddr @reserved_ip {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
 		ip6 daddr @reserved_ip6 {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
 		{% if (has_cn4): %}
-		ip daddr @china_ip return
+		ip daddr @china_ip counter return
 		{% endif %}
 		{% if (has_cn6): %}
-		ip6 daddr @china_ip6 return
+		ip6 daddr @china_ip6 counter return
 		{% endif %}
 		{% if (length(bypass_udp_ports) > 0): %}
 		meta l4proto udp udp dport @bypass_udp_ports return
@@ -436,10 +436,10 @@ table inet concord {
 		ip daddr @reserved_ip {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
 		ip6 daddr @reserved_ip6 {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
 		{% if (has_cn4): %}
-		ip daddr @china_ip return
+		ip daddr @china_ip counter return
 		{% endif %}
 		{% if (has_cn6): %}
-		ip6 daddr @china_ip6 return
+		ip6 daddr @china_ip6 counter return
 		{% endif %}
 		{% if (common_ports_only && length(proxy_tcp_ports) > 0): %}
 		{% if (ipv4_proxy): %}
@@ -473,10 +473,10 @@ table inet concord {
 		ip daddr @reserved_ip {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
 		ip6 daddr @reserved_ip6 {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
 		{% if (has_cn4): %}
-		ip daddr @china_ip return
+		ip daddr @china_ip counter return
 		{% endif %}
 		{% if (has_cn6): %}
-		ip6 daddr @china_ip6 return
+		ip6 daddr @china_ip6 counter return
 		{% endif %}
 		{% if (length(bypass_udp_ports) > 0): %}
 		meta l4proto udp udp dport @bypass_udp_ports return

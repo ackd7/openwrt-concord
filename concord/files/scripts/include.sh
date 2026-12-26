@@ -5,6 +5,8 @@ PROFILES_DIR="$HOME_DIR/profiles"
 SUBSCRIPTIONS_DIR="$HOME_DIR/subscriptions"
 MIXIN_FILE_PATH="$HOME_DIR/mixin.yaml"
 NFTABLES_DIR="$HOME_DIR/nftables"
+GEODATA_DIR="$HOME_DIR/geodata"
+GEODATA_MIN_FREE_KB=16384
 SCRIPTS_DIR="$HOME_DIR/scripts"
 UCODE_DIR="$HOME_DIR/ucode"
 
@@ -34,18 +36,71 @@ concord_log() {
 	printf '[%s] [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$tag" "$*" >> "$APP_LOG_PATH"
 }
 
+concord_geodata_overlay_free_kb() {
+	local free_kb
+	free_kb="$(df -Pk /overlay 2>/dev/null | awk 'NR == 2 { print $4; exit }')"
+	case "$free_kb" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	printf '%s\n' "$free_kb"
+	return 0
+}
+
+concord_geodata_can_persist() {
+	local free_kb
+	free_kb="$(concord_geodata_overlay_free_kb 2>/dev/null)" || return 1
+	[ "$free_kb" -ge "$GEODATA_MIN_FREE_KB" ]
+}
+
+concord_geodata_persist_file() {
+	local src="$1" name="$2" dst tmp
+	[ -s "$src" ] || return 1
+	if ! concord_geodata_can_persist; then
+		concord_log "GeoData" "Not persisting $name: /overlay free space below ${GEODATA_MIN_FREE_KB} KiB."
+		return 0
+	fi
+	mkdir -p "$GEODATA_DIR" || return 1
+	dst="$GEODATA_DIR/$name"
+	tmp="$dst.new.$$"
+	if cp -f "$src" "$tmp" 2>/dev/null && mv -f "$tmp" "$dst"; then
+		concord_log "GeoData" "Persisted $name to $GEODATA_DIR ($(wc -c < "$dst" 2>/dev/null || echo 0) bytes)."
+		return 0
+	fi
+	rm -f "$tmp" 2>/dev/null || true
+	concord_log "GeoData" "Warning: failed to persist $name to $GEODATA_DIR."
+	return 1
+}
+
+concord_geodata_sync_to_run() {
+	local f src dst
+	for f in Country.mmdb geoip.metadb GeoSite.dat ASN.mmdb; do
+		src="$GEODATA_DIR/$f"
+		dst="$RUN_HOME_DIR/$f"
+		if [ -s "$src" ] && [ -s "$dst" ] && cmp -s "$src" "$dst" 2>/dev/null; then
+			continue
+		fi
+		if [ -s "$src" ]; then
+			if cp -f "$src" "$dst.new" 2>/dev/null && mv -f "$dst.new" "$dst"; then
+				concord_log "GeoData" "Restored $f from $GEODATA_DIR to $RUN_HOME_DIR."
+			else
+				rm -f "$dst.new" 2>/dev/null || true
+				concord_log "GeoData" "Warning: failed to restore $f from $GEODATA_DIR."
+			fi
+		elif [ -s "$dst" ]; then
+			# One-time migration: keep already downloaded GeoData across reboots.
+			concord_geodata_persist_file "$dst" "$f" || true
+		fi
+	done
+	return 0
+}
+
 concord_prepare_dirs() {
 	mkdir -p "$PROFILES_DIR" "$SUBSCRIPTIONS_DIR" "$NFTABLES_DIR" "$RUN_DIR" "$RUN_HOME_DIR" "$LOG_DIR" /tmp/concord
 	[ -f "$APP_LOG_PATH" ] || touch "$APP_LOG_PATH"
 	[ -f "$CORE_LOG_PATH" ] || touch "$CORE_LOG_PATH"
-	# Keep geodata in persistent or tmpfs run home without breaking symlink safety
-	if [ -d "$HOME_DIR/geodata" ]; then
-		for f in Country.mmdb geoip.metadb GeoSite.dat ASN.mmdb; do
-			if [ -f "$HOME_DIR/geodata/$f" ] && [ ! -f "$RUN_HOME_DIR/$f" ]; then
-				cp -f "$HOME_DIR/geodata/$f" "$RUN_HOME_DIR/$f" 2>/dev/null || true
-			fi
-		done
-	fi
+	# Restore /etc/concord/geodata files to RAM run home, or migrate current tmpfs
+	# copies to persistent storage when /overlay has >=16 MiB free.
+	concord_geodata_sync_to_run
 }
 
 concord_resolve_binary() {
