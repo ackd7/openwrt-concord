@@ -39,9 +39,9 @@ done
 if [ -n "$MISSING" ]; then
 	echo "Missing required tools:$MISSING" >&2
 	if command -v apk >/dev/null 2>&1; then
-		echo "Install with: apk add curl nftables-json ip-full ucode ucode-mod-fs ucode-mod-uci ucode-mod-ubus kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-dummy" >&2
+		echo "Install with: apk add curl ca-bundle nftables-json ip-full libstdcpp6 libgcc1 ucode ucode-mod-digest ucode-mod-fs ucode-mod-uci ucode-mod-ubus kmod-inet-diag kmod-nft-fib kmod-nft-nat kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-dummy" >&2
 	else
-		echo "Install with: opkg install curl nftables-json ip-full ucode kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-dummy" >&2
+		echo "Install with: opkg install curl ca-bundle nftables-json ip-full libstdcpp6 libgcc1 ucode ucode-mod-digest kmod-inet-diag kmod-nft-fib kmod-nft-nat kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-dummy" >&2
 	fi
 	exit 1
 fi

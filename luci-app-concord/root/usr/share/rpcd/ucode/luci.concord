@@ -132,7 +132,7 @@ const methods = {
 			const pid = get_running_pid();
 			const running = pid > 0;
 			const rss_kb = running ? get_process_rss_kb(pid) : 0;
-			const hijacked = running && access(HIJACK_FLAG, 'r');
+			const hijacked = running && (access(HIJACK_FLAG, 'r') == true);
 			const core = get_core_status();
 			const passwall_active = check_passwall_conflict();
 

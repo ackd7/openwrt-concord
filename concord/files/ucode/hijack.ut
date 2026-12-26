@@ -132,10 +132,18 @@
 	const reserved_ip = filter(uci_array(uci.get('concord', 'proxy', 'reserved_ip')), valid_ipv4_cidr);
 	const reserved_ip6 = filter(uci_array(uci.get('concord', 'proxy', 'reserved_ip6')), valid_ipv6_cidr);
 
-	const tproxy_fw_mark = uci.get('concord', 'routing', 'tproxy_fw_mark') || '0x160';
-	const tproxy_fw_mask = uci.get('concord', 'routing', 'tproxy_fw_mask') || '0xFFF';
-	const tun_fw_mark = uci.get('concord', 'routing', 'tun_fw_mark') || '0x161';
-	const tun_fw_mask = uci.get('concord', 'routing', 'tun_fw_mask') || '0xFFF';
+	function valid_mark(v, def) {
+		const s = '' + (v ?? '');
+		if (match(s, /^0[xX][0-9A-Fa-f]{1,8}$/) || match(s, /^[0-9]{1,10}$/)) return s;
+		return def;
+	}
+
+	const tproxy_fw_mark = valid_mark(uci.get('concord', 'routing', 'tproxy_fw_mark'), '0x160');
+	const tproxy_fw_mask = valid_mark(uci.get('concord', 'routing', 'tproxy_fw_mask'), '0xFFF');
+	const tproxy_fw_umask = sprintf('0x%08x', (~int(tproxy_fw_mask)) & 0xFFFFFFFF);
+	const tun_fw_mark = valid_mark(uci.get('concord', 'routing', 'tun_fw_mark'), '0x161');
+	const tun_fw_mask = valid_mark(uci.get('concord', 'routing', 'tun_fw_mask'), '0xFFF');
+	const tun_fw_umask = sprintf('0x%08x', (~int(tun_fw_mask)) & 0xFFFFFFFF);
 
 	const proxy_nfproto = [];
 	if (ipv4_proxy) push(proxy_nfproto, 'ipv4');
@@ -268,12 +276,6 @@ table inet concord {
 
 	chain mangle_prerouting_lan {
 		type filter hook prerouting priority mangle; policy accept;
-		{% if (tcp_mode == 'tproxy' || udp_mode == 'tproxy'): %}
-		iifname "lo" meta l4proto { tcp, udp } meta mark & {{ tproxy_fw_mask }} == {{ tproxy_fw_mark }} tproxy to :{{ tproxy_port }} counter accept
-		{% endif %}
-		{% if (tcp_mode == 'tun' || udp_mode == 'tun'): %}
-		iifname "{{ tun_device }}" meta l4proto { icmp, icmpv6, tcp, udp } counter accept
-		{% endif %}
 		iifname != @lan_devices return
 		{% if (lan_acl_mode == 'only' && !has_acl): %}
 		return
@@ -316,19 +318,31 @@ table inet concord {
 		meta l4proto udp udp dport 443 counter reject
 		{% endif %}
 		{% if (tcp_mode == 'tproxy'): %}
-		meta l4proto tcp meta mark set {{ tproxy_fw_mark }} tproxy to :{{ tproxy_port }} counter accept
+		meta l4proto tcp meta mark set meta mark & {{ tproxy_fw_umask }} | {{ tproxy_fw_mark }} tproxy to :{{ tproxy_port }} counter accept
 		{% elif (tcp_mode == 'tun'): %}
-		meta l4proto tcp meta mark set {{ tun_fw_mark }} counter accept
+		meta l4proto tcp meta mark set meta mark & {{ tun_fw_umask }} | {{ tun_fw_mark }} counter accept
 		{% endif %}
 		{% if (udp_mode == 'tproxy'): %}
-		meta l4proto udp meta mark set {{ tproxy_fw_mark }} tproxy to :{{ tproxy_port }} counter accept
+		meta l4proto udp meta mark set meta mark & {{ tproxy_fw_umask }} | {{ tproxy_fw_mark }} tproxy to :{{ tproxy_port }} counter accept
 		{% elif (udp_mode == 'tun'): %}
-		meta l4proto udp meta mark set {{ tun_fw_mark }} counter accept
+		meta l4proto udp meta mark set meta mark & {{ tun_fw_umask }} | {{ tun_fw_mark }} counter accept
 		{% endif %}
 	}
 	{% endif %}
 
 	{% if (router_proxy): %}
+	{% if (tcp_mode == 'tproxy' || udp_mode == 'tproxy' || tcp_mode == 'tun' || udp_mode == 'tun'): %}
+	chain mangle_prerouting_router {
+		type filter hook prerouting priority mangle - 1; policy accept;
+		{% if (tcp_mode == 'tproxy' || udp_mode == 'tproxy'): %}
+		iifname "lo" meta l4proto { tcp, udp } meta mark & {{ tproxy_fw_mask }} == {{ tproxy_fw_mark }} tproxy to :{{ tproxy_port }} counter accept
+		{% endif %}
+		{% if (tcp_mode == 'tun' || udp_mode == 'tun'): %}
+		iifname "{{ tun_device }}" meta l4proto { icmp, icmpv6, tcp, udp } counter accept
+		{% endif %}
+	}
+	{% endif %}
+
 	chain nat_output {
 		type nat hook output priority filter; policy accept;
 		meta mark == {{ routing_mark_hex }} return
@@ -377,14 +391,14 @@ table inet concord {
 		meta l4proto udp udp dport 443 counter reject
 		{% endif %}
 		{% if (tcp_mode == 'tproxy'): %}
-		meta l4proto tcp meta mark set {{ tproxy_fw_mark }} counter accept
+		meta l4proto tcp meta mark set meta mark & {{ tproxy_fw_umask }} | {{ tproxy_fw_mark }} counter accept
 		{% elif (tcp_mode == 'tun'): %}
-		meta l4proto tcp meta mark set {{ tun_fw_mark }} counter accept
+		meta l4proto tcp meta mark set meta mark & {{ tun_fw_umask }} | {{ tun_fw_mark }} counter accept
 		{% endif %}
 		{% if (udp_mode == 'tproxy'): %}
-		meta l4proto udp meta mark set {{ tproxy_fw_mark }} counter accept
+		meta l4proto udp meta mark set meta mark & {{ tproxy_fw_umask }} | {{ tproxy_fw_mark }} counter accept
 		{% elif (udp_mode == 'tun'): %}
-		meta l4proto udp meta mark set {{ tun_fw_mark }} counter accept
+		meta l4proto udp meta mark set meta mark & {{ tun_fw_umask }} | {{ tun_fw_mark }} counter accept
 		{% endif %}
 	}
 	{% endif %}

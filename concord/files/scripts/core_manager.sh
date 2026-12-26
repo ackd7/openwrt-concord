@@ -78,6 +78,19 @@ cmd_status() {
 	' "$installed" "$bin" "$target" "$ver" "${size_kb:-0}" "${overlay_kb:-0}" "${tmp_kb:-0}"
 }
 
+compute_sha256() {
+	local file="$1"
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$file" | awk '{print $1}'
+		return 0
+	fi
+	if command -v ucode >/dev/null 2>&1; then
+		ucode -e 'import { sha256_file } from "digest"; const h = sha256_file(ARGV[0]); if (!h) exit(1); print(h, "\n");' "$file" 2>/dev/null
+		return $?
+	fi
+	return 1
+}
+
 cmd_download() {
 	local storage path mirror target custom_url
 	storage="$(uci -q get concord.config.core_storage || echo tmpfs)"
@@ -167,12 +180,6 @@ cmd_download() {
 
 	# Official downloads require a verified SHA256 checksum (fail-closed)
 	if [ -z "$custom_url" ]; then
-		if ! command -v sha256sum >/dev/null 2>&1; then
-			concord_log "Core" "sha256sum is not available; refusing unverified official download."
-			rm -f "$tmp_file"
-			echo "sha256sum not available" >&2
-			exit 1
-		fi
 		local sha_file="/tmp/concord/dl/SHA256SUMS"
 		if ! curl -fsSL --connect-timeout 10 --max-time 30 -o "$sha_file" "$(wrap_url "$sha_url" "$mirror")"; then
 			concord_log "Core" "Failed to download SHA256SUMS: ${sha_url}"
@@ -188,7 +195,13 @@ cmd_download() {
 			echo "SHA256SUMS entry not found for ${asset_name}" >&2
 			exit 1
 		fi
-		actual="$(sha256sum "$tmp_file" | awk '{print $1}')"
+		actual="$(compute_sha256 "$tmp_file" || true)"
+		if [ -z "$actual" ]; then
+			concord_log "Core" "Neither sha256sum nor ucode-mod-digest is available; refusing unverified official download."
+			rm -rf /tmp/concord/dl/*
+			echo "sha256 calculator not available" >&2
+			exit 1
+		fi
 		if [ "$expected" != "$actual" ]; then
 			concord_log "Core" "SHA256 mismatch! expected=${expected} actual=${actual}"
 			rm -rf /tmp/concord/dl/*

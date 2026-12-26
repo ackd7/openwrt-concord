@@ -182,18 +182,20 @@ function parseInlineRuleList(text) {
 
 function addGeneratedRule(list, rule) {
 	const r = trimRule(stripRuleControl(rule));
-	if (length(r) == 0 || seenGeneratedRules[r]) return;
-	seenGeneratedRules[r] = true;
+	const k = lc(r);
+	if (length(r) == 0 || seenGeneratedRules[k]) return;
+	seenGeneratedRules[k] = true;
 	push(list, r);
 }
 
 function emitRuleLines(dest, rules, indent, skipExisting) {
 	for (let r in rules) {
 		const v = trimRule(stripRuleControl(r));
+		const k = lc(v);
 		if (length(v) == 0) continue;
-		if (skipExisting && existingRuleLines[v]) continue;
-		if (emittedRuleLines[v]) continue;
-		emittedRuleLines[v] = true;
+		if (skipExisting && existingRuleLines[k]) continue;
+		if (emittedRuleLines[k]) continue;
+		emittedRuleLines[k] = true;
 		push(dest, `${indent}- ${v}`);
 	}
 }
@@ -206,13 +208,13 @@ for (let i = 0; i < length(lines); i++) {
 		rulesScan = skm[1] == 'rules';
 		if (rulesScan) {
 			const rest = trim(substr(sl, length(skm[0])));
-			for (let r in parseInlineRuleList(rest)) existingRuleLines[r] = true;
+			for (let r in parseInlineRuleList(rest)) existingRuleLines[lc(r)] = true;
 		}
 		continue;
 	}
 	if (rulesScan) {
 		const srm = match(sl, /^[ \t]*-[ \t]+(.+)$/);
-		if (srm) existingRuleLines[trimRule(stripRuleControl(srm[1]))] = true;
+		if (srm) existingRuleLines[lc(trimRule(stripRuleControl(srm[1])))] = true;
 		else if (trim(sl) != '' && !match(sl, /^[ \t]*#/)) rulesScan = false;
 	}
 }
@@ -406,8 +408,9 @@ for (let i = 0; i < length(lines); i++) {
 				// Normalize inline forms (rules: [] / rules: null / rules: [...]) to a block list
 				push(kept, 'rules:');
 				for (let r in parseInlineRuleList(inlineRaw)) {
-					if (emittedRuleLines[r]) continue;
-					emittedRuleLines[r] = true;
+					const rk = lc(r);
+					if (emittedRuleLines[rk]) continue;
+					emittedRuleLines[rk] = true;
 					push(kept, `${ruleIndent}- ${r}`);
 				}
 			}
