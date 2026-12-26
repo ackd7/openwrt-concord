@@ -36,11 +36,11 @@
 	const bypass_tailscale = uci_bool(uci.get('concord', 'proxy', 'bypass_tailscale'), true);
 
 	const lan_acl_mode = uci.get('concord', 'proxy', 'lan_acl_mode') || 'all';
-	const lan_acl_ips = filter(uci_array(uci.get('concord', 'proxy', 'lan_acl_ips')), (x) => match(x, /^\d+\.\d+\.\d+\.\d+(\/\d+)?$/));
+	const lan_acl_ips = filter(uci_array(uci.get('concord', 'proxy', 'lan_acl_ips')), (x) => match(x, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/));
 	const lan_acl_macs = filter(uci_array(uci.get('concord', 'proxy', 'lan_acl_macs')), (x) => match(x, /^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$/));
 
 	const bypass_udp_raw = trim(uci.get('concord', 'proxy', 'bypass_udp_ports') || '');
-	const bypass_udp_ports = length(bypass_udp_raw) > 0 ? filter(split(bypass_udp_raw, /[\s,]+/), (x) => match(x, /^\d+$/)) : [];
+	const bypass_udp_ports = length(bypass_udp_raw) > 0 ? filter(split(bypass_udp_raw, /[ \t,]+/), (x) => match(x, /^[0-9]+$/)) : [];
 	if (bypass_tailscale) {
 		if (index(bypass_udp_ports, '41641') < 0) push(bypass_udp_ports, '41641');
 		if (index(bypass_udp_ports, '3478') < 0) push(bypass_udp_ports, '3478');

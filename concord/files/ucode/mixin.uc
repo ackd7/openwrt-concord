@@ -91,16 +91,18 @@ let firstGroup = '';
 let inGroups = false;
 for (let i = 0; i < length(lines); i++) {
 	const ln = lines[i];
-	if (match(ln, /^proxy-groups\s*:/)) {
+	if (match(ln, /^proxy-groups[ \t]*:/)) {
 		inGroups = true;
 		continue;
 	}
 	if (inGroups) {
-		if (match(ln, /^[A-Za-z0-9_-]+\s*:/)) {
+		if (match(ln, /^[A-Za-z0-9_-]+[ \t]*:/)) {
 			inGroups = false;
 			continue;
 		}
-		const gm = match(ln, /^\s*-\s*name\s*:\s*(.+)$/) || match(ln, /^\s+name\s*:\s*(.+)$/);
+		const gm = match(ln, /^[ \t]*-[ \t]*name[ \t]*:[ \t]*(.+)$/)
+			|| match(ln, /^[ \t]+name[ \t]*:[ \t]*(.+)$/)
+			|| match(ln, /^[ \t]*-[ \t]*\{[^}]*name[ \t]*:[ \t]*([^,}]+)/);
 		if (gm) {
 			let gname = trim(gm[1]);
 			gname = replace(gname, /^['"]|['"]$/g, '');
@@ -229,13 +231,13 @@ if (custom_mixin && access('/etc/concord/mixin.yaml', 'r')) {
 	let inPrepend = false;
 	for (let line in split(mraw, '\n')) {
 		const clean = replace(line, /\r$/, '');
-		if (match(clean, /^rules-prepend:\s*$/)) {
+		if (match(clean, /^rules-prepend:[ \t]*$/)) {
 			inPrepend = true;
 			continue;
 		}
 		if (inPrepend) {
-			if (match(clean, /^\s*-\s+(.+)$/)) {
-				const m = match(clean, /^\s*-\s+(.+)$/);
+			const m = match(clean, /^[ \t]*-[ \t]+(.+)$/);
+			if (m) {
 				push(mixinPrepend, trim(m[1]));
 			} else if (match(clean, /^[a-zA-Z0-9_-]+:/)) {
 				inPrepend = false;
@@ -275,7 +277,7 @@ let insertedRules = false;
 
 for (let i = 0; i < length(lines); i++) {
 	const line = lines[i];
-	const km = match(line, /^([A-Za-z0-9_-]+)\s*:/);
+	const km = match(line, /^([A-Za-z0-9_-]+)[ \t]*:/);
 	if (km) {
 		const k = km[1];
 		if (replaceKeys[k]) {
@@ -292,7 +294,7 @@ for (let i = 0; i < length(lines); i++) {
 		continue;
 	}
 	if (skipping) {
-		if (line == '' || match(line, /^[\s#-]/) || match(line, /^\s*$/)) {
+		if (line == '' || match(line, /^[ \t#-]/) || match(line, /^[ \t]*$/)) {
 			continue;
 		}
 		skipping = false;

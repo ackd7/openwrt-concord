@@ -44,7 +44,7 @@ export function get_process_rss_kb(pid) {
 	if (!pid) return 0;
 	const status = readfile(`/proc/${pid}/status`);
 	if (!status) return 0;
-	const m = match(status, /VmRSS:\s+(\d+)\s+kB/);
+	const m = match(status, /VmRSS:[ \t]+([0-9]+)[ \t]+kB/);
 	return m ? int(m[1]) : 0;
 };
 

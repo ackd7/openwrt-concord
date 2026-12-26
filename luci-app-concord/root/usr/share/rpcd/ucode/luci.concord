@@ -26,7 +26,7 @@ function safe_name(name) {
 function get_running_pid() {
 	if (!access(PID_FILE, 'r')) return 0;
 	const raw = trim(readfile(PID_FILE) || '');
-	if (!match(raw, /^\d+$/)) return 0;
+	if (!match(raw, /^[0-9]+$/)) return 0;
 	const pid = int(raw);
 	if (pid <= 0 || !access(`/proc/${pid}/cmdline`, 'r')) return 0;
 	return pid;
@@ -352,16 +352,18 @@ const methods = {
 				const raw = readfile(path) || '';
 				let inGroups = false;
 				for (let line in split(replace(raw, /\r\n/g, '\n'), '\n')) {
-					if (match(line, /^proxy-groups\s*:/)) {
+					if (match(line, /^proxy-groups[ \t]*:/)) {
 						inGroups = true;
 						continue;
 					}
 					if (inGroups) {
-						if (match(line, /^[A-Za-z0-9_-]+\s*:/)) {
+						if (match(line, /^[A-Za-z0-9_-]+[ \t]*:/)) {
 							inGroups = false;
 							continue;
 						}
-						const gm = match(line, /^\s*-\s*name\s*:\s*(.+)$/) || match(line, /^\s+name\s*:\s*(.+)$/);
+						const gm = match(line, /^[ \t]*-[ \t]*name[ \t]*:[ \t]*(.+)$/)
+							|| match(line, /^[ \t]+name[ \t]*:[ \t]*(.+)$/)
+							|| match(line, /^[ \t]*-[ \t]*\{[^}]*name[ \t]*:[ \t]*([^,}]+)/);
 						if (gm) {
 							let gname = replace(trim(gm[1]), /^['"]|['"]$/g, '');
 							if (length(gname) > 0 && index(groups, gname) < 0) push(groups, gname);
