@@ -41,8 +41,10 @@ define Package/concord-core/description
 endef
 
 define Build/Prepare
-	mkdir -p $(PKG_BUILD_DIR)
-	$(TAR) -xzf $(DL_DIR)/$(PKG_SOURCE) -C $(PKG_BUILD_DIR)
+	mkdir -p $(PKG_BUILD_DIR)/unpack $(PKG_BUILD_DIR)/stage
+	$(TAR) -xzf $(DL_DIR)/$(PKG_SOURCE) -C $(PKG_BUILD_DIR)/unpack
+	find $(PKG_BUILD_DIR)/unpack -maxdepth 2 -type f \( -name 'concord' -o -name 'concord-*' \) ! -name '*.tar.gz' ! -name '*.so*' ! -name 'SHA256SUMS' -exec cp -f {} $(PKG_BUILD_DIR)/stage/concord \;
+	test -f $(PKG_BUILD_DIR)/stage/concord
 endef
 
 define Build/Compile
@@ -50,12 +52,10 @@ endef
 
 define Package/concord-core/install
 	$(INSTALL_DIR) $(1)/usr/bin
-	CONCORD_BIN="$$(find $(PKG_BUILD_DIR) -maxdepth 2 -type f \( -name 'concord' -o -name 'concord-*' \) ! -name '*.tar.gz' ! -name '*.so*' ! -name 'SHA256SUMS' | head -n 1)"; \
-	test -n "$$CONCORD_BIN"; \
-	$(INSTALL_BIN) "$$CONCORD_BIN" $(1)/usr/bin/concord
-	if find $(PKG_BUILD_DIR) -maxdepth 2 -type f -name '*.so*' | grep -q .; then \
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/stage/concord $(1)/usr/bin/concord
+	if find $(PKG_BUILD_DIR)/unpack -maxdepth 2 -type f -name '*.so*' | grep -q .; then \
 		$(INSTALL_DIR) $(1)/usr/lib; \
-		find $(PKG_BUILD_DIR) -maxdepth 2 -type f -name '*.so*' -exec $(INSTALL_DATA) {} $(1)/usr/lib/ \; ; \
+		find $(PKG_BUILD_DIR)/unpack -maxdepth 2 -type f -name '*.so*' -exec $(INSTALL_DATA) {} $(1)/usr/lib/ \; ; \
 	fi
 endef
 
