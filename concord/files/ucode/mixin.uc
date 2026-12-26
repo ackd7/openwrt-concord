@@ -287,8 +287,17 @@ for (let i = 0; i < length(lines); i++) {
 		skipping = false;
 		push(kept, line);
 		if (k == 'rules' && !overrideAllRules && !insertedRules) {
-			for (let r in mixinPrepend) push(kept, `  - ${r}`);
-			for (let r in generatedPrepend) push(kept, `  - ${r}`);
+			// Detect existing sequence indentation under rules: (e.g. 0 spaces from PyYAML vs 2 spaces)
+			let ruleIndent = '  ';
+			for (let j = i + 1; j < length(lines); j++) {
+				const nl = lines[j];
+				if (nl == '' || match(nl, /^[ \t]*#/) || match(nl, /^[ \t]*$/)) continue;
+				const im = match(nl, /^([ \t]*)-/);
+				if (im) ruleIndent = im[1];
+				break;
+			}
+			for (let r in mixinPrepend) push(kept, `${ruleIndent}- ${r}`);
+			for (let r in generatedPrepend) push(kept, `${ruleIndent}- ${r}`);
 			insertedRules = true;
 		}
 		continue;
