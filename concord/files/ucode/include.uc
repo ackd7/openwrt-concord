@@ -26,7 +26,19 @@ export function uci_array(v) {
 
 export function yaml_quote(s) {
 	const str = '' + (s ?? '');
-	return `"${replace(replace(str, '\\', '\\\\'), '"', '\\"')}"`;
+	let out = '';
+	for (let i = 0; i < length(str); i++) {
+		const c = substr(str, i, 1);
+		const o = ord(c);
+		if (c == '\\') out += '\\\\';
+		else if (c == '"') out += '\\"';
+		else if (c == '\r') out += '\\r';
+		else if (c == '\n') out += '\\n';
+		else if (c == '\t') out += '\\t';
+		else if (o < 0x20 || o == 0x7f) out += sprintf('\\x%02x', o);
+		else out += c;
+	}
+	return '"' + out + '"';
 };
 
 export function get_cgroups_version() {

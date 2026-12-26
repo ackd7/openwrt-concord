@@ -11,16 +11,16 @@
 	const ubus = connect();
 	uci.load('concord');
 
-	const redir_port = uci_int(uci.get('concord', 'core', 'redir_port'), 7892);
-	const tproxy_port = uci_int(uci.get('concord', 'core', 'tproxy_port'), 7893);
-	const dns_port = uci_int(uci.get('concord', 'core', 'dns_port'), 1053);
+	let redir_port = uci_int(uci.get('concord', 'core', 'redir_port'), 7892);
+	let tproxy_port = uci_int(uci.get('concord', 'core', 'tproxy_port'), 7893);
+	let dns_port = uci_int(uci.get('concord', 'core', 'dns_port'), 1053);
 	const dns_mode = uci.get('concord', 'core', 'dns_mode') || 'fake-ip';
 	const tun_device = uci.get('concord', 'core', 'tun_device') || 'concord0';
 	const routing_mark_num = uci_int(uci.get('concord', 'core', 'routing_mark'), 354);
 	const routing_mark_hex = sprintf('0x%x', routing_mark_num);
 
-	const fake_ip_range = dns_mode == 'fake-ip' ? (uci.get('concord', 'mixin', 'fake_ip_range') || '198.18.0.1/16') : '';
-	const fake_ip6_range = dns_mode == 'fake-ip' ? (uci.get('concord', 'mixin', 'fake_ip6_range') || 'fc00::/18') : '';
+	let fake_ip_range = dns_mode == 'fake-ip' ? (uci.get('concord', 'mixin', 'fake_ip_range') || '198.18.0.1/16') : '';
+	let fake_ip6_range = dns_mode == 'fake-ip' ? (uci.get('concord', 'mixin', 'fake_ip6_range') || 'fc00::/18') : '';
 
 	const tcp_mode = uci.get('concord', 'proxy', 'tcp_mode') || 'redirect';
 	const udp_mode = uci.get('concord', 'proxy', 'udp_mode') || 'tproxy';
@@ -35,12 +35,86 @@
 	const bypass_china_ip6 = uci_bool(uci.get('concord', 'proxy', 'bypass_china_ip6'), false);
 	const bypass_tailscale = uci_bool(uci.get('concord', 'proxy', 'bypass_tailscale'), true);
 
+	function valid_port(v) {
+		if (!match('' + v, /^[0-9]{1,5}$/)) return false;
+		const n = int(v);
+		return n >= 1 && n <= 65535;
+	}
+
+	function valid_ipv4_addr(s) {
+		const octets = split(s, '.');
+		if (length(octets) != 4) return false;
+		for (let o in octets) {
+			if (!match(o, /^(0|[1-9][0-9]{0,2})$/)) return false;
+			if (int(o) > 255) return false;
+		}
+		return true;
+	}
+
+	function valid_ipv4_cidr(s) {
+		const parts = split(s, '/');
+		if (length(parts) < 1 || length(parts) > 2) return false;
+		if (!valid_ipv4_addr(parts[0])) return false;
+		if (length(parts) == 2) {
+			if (!match(parts[1], /^(0|[1-9][0-9]?)$/) || int(parts[1]) > 32) return false;
+		}
+		return true;
+	}
+
+	function ipv6_part_len(s) {
+		if (s == '') return 0;
+		const groups = split(s, ':');
+		let n = 0;
+		for (let i = 0; i < length(groups); i++) {
+			const g = groups[i];
+			if (g == '') return -1;
+			if (index(g, '.') >= 0) {
+				if (i != length(groups) - 1 || !valid_ipv4_addr(g)) return -1;
+				n += 2;
+			} else {
+				if (!match(g, /^[0-9A-Fa-f]{1,4}$/)) return -1;
+				n += 1;
+			}
+		}
+		return n;
+	}
+
+	function valid_ipv6_addr(s) {
+		if (length(s) == 0 || index(s, ':') < 0) return false;
+		const halves = split(s, '::');
+		if (length(halves) > 2) return false;
+		const a = ipv6_part_len(halves[0]);
+		if (a < 0) return false;
+		if (length(halves) == 2) {
+			const b = ipv6_part_len(halves[1]);
+			if (b < 0) return false;
+			return a + b < 8;
+		}
+		return a == 8;
+	}
+
+	function valid_ipv6_cidr(s) {
+		const parts = split(s, '/');
+		if (length(parts) < 1 || length(parts) > 2) return false;
+		if (!valid_ipv6_addr(parts[0])) return false;
+		if (length(parts) == 2) {
+			if (!match(parts[1], /^(0|[1-9][0-9]{0,2})$/) || int(parts[1]) > 128) return false;
+		}
+		return true;
+	}
+
+	if (!valid_port(redir_port)) redir_port = 7892;
+	if (!valid_port(tproxy_port)) tproxy_port = 7893;
+	if (!valid_port(dns_port)) dns_port = 1053;
+	if (fake_ip_range != '' && !valid_ipv4_cidr(fake_ip_range)) fake_ip_range = '198.18.0.1/16';
+	if (fake_ip6_range != '' && !valid_ipv6_cidr(fake_ip6_range)) fake_ip6_range = 'fc00::/18';
+
 	const lan_acl_mode = uci.get('concord', 'proxy', 'lan_acl_mode') || 'all';
-	const lan_acl_ips = filter(uci_array(uci.get('concord', 'proxy', 'lan_acl_ips')), (x) => match(x, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/));
+	const lan_acl_ips = filter(uci_array(uci.get('concord', 'proxy', 'lan_acl_ips')), valid_ipv4_cidr);
 	const lan_acl_macs = filter(uci_array(uci.get('concord', 'proxy', 'lan_acl_macs')), (x) => match(x, /^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$/));
 
 	const bypass_udp_raw = trim(uci.get('concord', 'proxy', 'bypass_udp_ports') || '');
-	const bypass_udp_ports = length(bypass_udp_raw) > 0 ? filter(split(bypass_udp_raw, /[ \t,]+/), (x) => match(x, /^[0-9]+$/)) : [];
+	const bypass_udp_ports = length(bypass_udp_raw) > 0 ? filter(split(bypass_udp_raw, /[ \t,]+/), valid_port) : [];
 	if (bypass_tailscale) {
 		if (index(bypass_udp_ports, '41641') < 0) push(bypass_udp_ports, '41641');
 		if (index(bypass_udp_ports, '3478') < 0) push(bypass_udp_ports, '3478');
@@ -55,8 +129,8 @@
 	}
 	if (length(lan_devices) == 0) push(lan_devices, 'br-lan');
 
-	const reserved_ip = uci_array(uci.get('concord', 'proxy', 'reserved_ip'));
-	const reserved_ip6 = uci_array(uci.get('concord', 'proxy', 'reserved_ip6'));
+	const reserved_ip = filter(uci_array(uci.get('concord', 'proxy', 'reserved_ip')), valid_ipv4_cidr);
+	const reserved_ip6 = filter(uci_array(uci.get('concord', 'proxy', 'reserved_ip6')), valid_ipv6_cidr);
 
 	const tproxy_fw_mark = uci.get('concord', 'routing', 'tproxy_fw_mark') || '0x160';
 	const tproxy_fw_mask = uci.get('concord', 'routing', 'tproxy_fw_mask') || '0xFFF';
@@ -153,6 +227,9 @@ table inet concord {
 	chain dstnat_lan {
 		type nat hook prerouting priority dstnat + 1; policy accept;
 		iifname != @lan_devices return
+		{% if (lan_acl_mode == 'only' && !has_acl): %}
+		return
+		{% endif %}
 		{% if (has_acl && lan_acl_mode == 'bypass'): %}
 		{% if (length(lan_acl_ips) > 0): %}
 		ip saddr @lan_acl_ips return
@@ -198,6 +275,9 @@ table inet concord {
 		iifname "{{ tun_device }}" meta l4proto { icmp, icmpv6, tcp, udp } counter accept
 		{% endif %}
 		iifname != @lan_devices return
+		{% if (lan_acl_mode == 'only' && !has_acl): %}
+		return
+		{% endif %}
 		{% if (has_acl && lan_acl_mode == 'bypass'): %}
 		{% if (length(lan_acl_ips) > 0): %}
 		ip saddr @lan_acl_ips return

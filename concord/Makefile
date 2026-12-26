@@ -28,8 +28,6 @@ endef
 define Package/concord/conffiles
 /etc/config/concord
 /etc/concord/mixin.yaml
-/etc/concord/profiles
-/etc/concord/subscriptions
 endef
 
 define Package/concord/install

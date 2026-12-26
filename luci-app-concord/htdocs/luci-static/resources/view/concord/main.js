@@ -129,6 +129,15 @@ function injectStyles() {
 	}
 }
 
+const BOOLEAN_PROPS = {
+	disabled: 'disabled',
+	readonly: 'readOnly',
+	readOnly: 'readOnly',
+	checked: 'checked',
+	selected: 'selected',
+	hidden: 'hidden'
+};
+
 function el(tag, attrs, children) {
 	const node = document.createElement(tag);
 	if (attrs) {
@@ -137,6 +146,8 @@ function el(tag, attrs, children) {
 			if (k === 'className') node.className = v;
 			else if (k === 'innerHTML') node.innerHTML = v;
 			else if (k === 'textContent') node.textContent = v;
+			else if (k === 'value') node.value = String(v);
+			else if (Object.prototype.hasOwnProperty.call(BOOLEAN_PROPS, k)) node[BOOLEAN_PROPS[k]] = !!v;
 			else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
 			else if (k === 'dataset') Object.assign(node.dataset, v);
 			else node.setAttribute(k, v);
@@ -191,10 +202,12 @@ return view.extend({
 			logTab: 'app',
 			editorKind: 'mixin',
 			editorName: '',
+			editorDirty: false,
 			busy: false
 		};
 
 		const refs = {};
+		const pickerValueSpans = {};
 		const root = el('div', { className: 'concord-app', 'data-theme': state.theme });
 
 		// Toast helper
@@ -210,9 +223,13 @@ return view.extend({
 		// Custom Frosted Liquid-Glass Picker Sheet (replaces every native <select>)
 		const sheetTitle = el('h3', { className: 'cd-sheet-title' });
 		const sheetOptions = el('div', { className: 'cd-sheet-options' });
+		let sheetReturnFocus = null;
 		const closeSheet = () => {
+			const wasOpen = sheetBackdrop.classList.contains('is-open');
 			sheetBackdrop.classList.remove('is-open');
 			sheetBackdrop.setAttribute('aria-hidden', 'true');
+			if (wasOpen && sheetReturnFocus && typeof sheetReturnFocus.focus === 'function') sheetReturnFocus.focus();
+			sheetReturnFocus = null;
 		};
 		const sheetBackdrop = el('div', {
 			className: 'cd-sheet-backdrop',
@@ -235,6 +252,7 @@ return view.extend({
 		]);
 
 		const openPicker = (title, options, currentValue, onSelect) => {
+			sheetReturnFocus = document.activeElement || null;
 			sheetTitle.textContent = title;
 			sheetOptions.innerHTML = '';
 			for (const opt of options) {
@@ -257,11 +275,32 @@ return view.extend({
 			}
 			sheetBackdrop.classList.add('is-open');
 			sheetBackdrop.setAttribute('aria-hidden', 'false');
+			const focusTarget = sheetOptions.querySelector('.cd-sheet-opt.is-selected') || sheetOptions.querySelector('.cd-sheet-opt');
+			if (focusTarget) focusTarget.focus();
 		};
 
-		document.addEventListener('keydown', (ev) => {
-			if (ev.key === 'Escape' && sheetBackdrop.classList.contains('is-open')) closeSheet();
-		});
+		const onDocumentKeydown = (ev) => {
+			if (!sheetBackdrop.classList.contains('is-open')) return;
+			if (ev.key === 'Escape') {
+				ev.preventDefault();
+				closeSheet();
+				return;
+			}
+			if (ev.key === 'Tab') {
+				const focusables = Array.from(sheetBackdrop.querySelectorAll('button:not([disabled])'));
+				if (focusables.length === 0) return;
+				const first = focusables[0];
+				const last = focusables[focusables.length - 1];
+				if (ev.shiftKey && document.activeElement === first) {
+					ev.preventDefault();
+					last.focus();
+				} else if (!ev.shiftKey && document.activeElement === last) {
+					ev.preventDefault();
+					first.focus();
+				}
+			}
+		};
+		document.addEventListener('keydown', onDocumentKeydown);
 
 		// Theme toggle button
 		const themeBtn = el('button', {
@@ -505,12 +544,18 @@ return view.extend({
 				onClick: async () => {
 					const r = await api.clashApi('PATCH', '/configs', '', JSON.stringify({ mode: m.id }));
 					if (r && r.ok) {
-						showToast('已切换为' + m.label);
-						for (const k of Object.keys(modeChipEls)) {
-							modeChipEls[k].setAttribute('aria-pressed', k === m.id ? 'true' : 'false');
+						syncModeUi(m.id);
+						try {
+							uci.set('concord', 'core', 'mode', m.id);
+							await uci.save();
+							await uci.apply();
+						} catch (err) {
+							showToast('已切换模式，但保存 UCI 失败：' + ((err && err.message) || err));
+							return;
 						}
+						showToast('已切换为' + m.label);
 					} else {
-						showToast('切换模式失败，请确认核心正在运行');
+						showToast('切换模式失败（HTTP ' + ((r && r.status) || 0) + '），请确认核心正在运行');
 					}
 				}
 			});
@@ -529,9 +574,16 @@ return view.extend({
 				refs.btnTestGroup.disabled = true;
 				showToast('正在测试代理组延迟：' + state.selectedGroup);
 				try {
-					await api.clashApi('GET', '/group/' + encodeURIComponent(state.selectedGroup) + '/delay', 'timeout=5000&url=https://www.gstatic.com/generate_204', '');
-					await loadProxies();
-					showToast('测速完成');
+					const r = await api.clashApi('GET', '/group/' + encodeURIComponent(state.selectedGroup) + '/delay', 'timeout=5000&url=https://www.gstatic.com/generate_204', '');
+					if (r && r.ok) {
+						await loadProxies();
+						showToast('测速完成');
+					} else {
+						const detail = (r && r.data && (r.data.message || r.data.error)) || (r && r.raw) || '';
+						showToast('测速失败（HTTP ' + ((r && r.status) || 0) + '）' + (detail ? '：' + String(detail).slice(0, 80) : ''));
+					}
+				} catch (err) {
+					showToast('测速失败：' + ((err && err.message) || err));
 				} finally {
 					refs.btnTestGroup.disabled = false;
 				}
@@ -669,10 +721,7 @@ return view.extend({
 				if (pr && pr.ok && pr.data) {
 					state.proxies = pr.data;
 					if (cf && cf.ok && cf.data && cf.data.mode) {
-						const cur = String(cf.data.mode).toLowerCase();
-						for (const k of Object.keys(modeChipEls)) {
-							modeChipEls[k].setAttribute('aria-pressed', k === cur ? 'true' : 'false');
-						}
+						syncModeUi(cf.data.mode);
 					}
 				} else {
 					state.proxiesError = 'Clash REST API 未响应（HTTP ' + ((pr && pr.status) || 0) + '），请确认外部控制地址与密钥配置正确。';
@@ -747,15 +796,44 @@ return view.extend({
 			return '策略组：' + val;
 		};
 
+		const SHUNT_TARGET_LABELS = {
+			route_ads: '广告与追踪拦截',
+			route_aigc: 'AIGC 智能服务',
+			route_streaming: '海外流媒体',
+			route_google: 'Google 与 Play 商店',
+			route_telegram: 'Telegram',
+			route_cn: '中国大陆直连',
+			route_default: '默认兜底策略'
+		};
+		const shuntTargetSpans = {};
+		const isKnownTarget = (v) => !v || v === 'FOLLOW' || v === 'DIRECT' || v === 'REJECT' || state.profileGroups.indexOf(v) >= 0;
+
 		const refreshProfileGroups = async () => {
 			const r = await api.profileGroups().catch(() => null);
 			if (r && Array.isArray(r.groups)) {
 				state.profileGroups = r.groups;
+				const stale = [];
+				for (const key of Object.keys(SHUNT_TARGET_LABELS)) {
+					if (!isKnownTarget(shuntDraft[key])) {
+						const old = shuntDraft[key];
+						shuntDraft[key] = 'FOLLOW';
+						if (shuntTargetSpans[key]) shuntTargetSpans[key].textContent = targetDisplay('FOLLOW');
+						stale.push((SHUNT_TARGET_LABELS[key] || key) + '「' + old + '」');
+					}
+				}
+				if (stale.length > 0) showToast('策略组已变化，以下目标已回退为「跟随原订阅」：' + stale.join('、'));
+				if (!isKnownTarget(newRuleTarget)) {
+					const old = newRuleTarget;
+					newRuleTarget = state.profileGroups[0] || 'DIRECT';
+					if (newRuleTargetLbl) newRuleTargetLbl.textContent = targetDisplay(newRuleTarget);
+					showToast('原目标策略组「' + old + '」已不存在，已回退为「' + targetDisplay(newRuleTarget) + '」');
+				}
 			}
 		};
 
 		const makeTargetPickerRow = (label, hint, key) => {
 			const valSpan = el('span', { textContent: targetDisplay(shuntDraft[key]) });
+			shuntTargetSpans[key] = valSpan;
 			const trigger = el('button', {
 				type: 'button',
 				className: 'cd-picker-trigger',
@@ -917,6 +995,12 @@ return view.extend({
 			placeholder: '每行一个国内 DNS / DoH，例如：\nhttps://dns.alidns.com/dns-query\nhttps://doh.pub/dns-query',
 			value: shuntDraft.dns_nameserver.join('\n')
 		});
+		const taDnsDefault = el('textarea', {
+			className: 'cd-textarea cd-textarea-sm',
+			spellcheck: 'false',
+			placeholder: '每行一个国内基础 DNS，例如：\n223.5.5.5\n119.29.29.29',
+			value: shuntDraft.dns_default.join('\n')
+		});
 		const taDnsFallback = el('textarea', {
 			className: 'cd-textarea cd-textarea-sm',
 			spellcheck: 'false',
@@ -974,9 +1058,11 @@ return view.extend({
 			uci.set('concord', 'mixin', 'dns_cn_policy', shuntDraft.dns_cn_policy ? '1' : '0');
 			const ns = linesToArray(taDnsNameserver.value);
 			const fb = linesToArray(taDnsFallback.value);
+			const dd = linesToArray(taDnsDefault.value);
 			const fi = linesToArray(taFakeIpFilter.value);
-			if (ns.length > 0) uci.set('concord', 'mixin', 'dns_nameserver', ns);
-			if (fb.length > 0) uci.set('concord', 'mixin', 'dns_fallback', fb);
+			uci.set('concord', 'mixin', 'dns_nameserver', ns);
+			uci.set('concord', 'mixin', 'dns_fallback', fb);
+			uci.set('concord', 'mixin', 'dns_default', dd);
 			uci.set('concord', 'mixin', 'fake_ip_filter', fi);
 
 			uci.set('concord', 'proxy', 'lan_acl_mode', shuntDraft.lan_acl_mode);
@@ -1115,6 +1201,10 @@ return view.extend({
 							taDnsNameserver
 						]),
 						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: '国内基础 DNS (default-nameserver)' }),
+							taDnsDefault
+						]),
+						el('div', { className: 'cd-field-group' }, [
 							el('label', { className: 'cd-field-label', textContent: '海外防污染 DoH (fallback)' }),
 							taDnsFallback
 						]),
@@ -1178,7 +1268,12 @@ return view.extend({
 		refs.subsTbody = el('tbody');
 		refs.filesTbody = el('tbody');
 		refs.editorTitle = el('span', { className: 'cd-badge', textContent: 'mixin.yaml' });
-		refs.editorTextarea = el('textarea', { className: 'cd-textarea', spellcheck: 'false', placeholder: '选择上方文件或 mixin.yaml 进行编辑' });
+		refs.editorTextarea = el('textarea', {
+			className: 'cd-textarea',
+			spellcheck: 'false',
+			placeholder: '选择上方文件或 mixin.yaml 进行编辑',
+			onInput: () => { state.editorDirty = true; }
+		});
 
 		const activateProfile = async (profileKey) => {
 			uci.set('concord', 'config', 'profile', profileKey);
@@ -1189,11 +1284,17 @@ return view.extend({
 			showToast('已选定配置：' + profileKey + '（重启或热重载后生效）');
 		};
 
+		let editorLoadSeq = 0;
 		const loadIntoEditor = async (kind, name, label) => {
+			if (state.editorDirty) {
+				if (!window.confirm('编辑器中有未保存的更改，确定要放弃并加载其他文件吗？')) return;
+			}
+			const seq = ++editorLoadSeq;
 			state.editorKind = kind;
 			state.editorName = name || '';
 			refs.editorTitle.textContent = label || name || kind;
 			const r = await api.readFile(kind, name || '');
+			if (seq !== editorLoadSeq) return;
 			if (r && r.ok) {
 				refs.editorTextarea.value = r.content || '';
 				refs.editorTextarea.readOnly = (kind === 'runtime' || kind === 'subscription');
@@ -1201,6 +1302,7 @@ return view.extend({
 				refs.editorTextarea.value = '';
 				showToast('读取失败：' + ((r && r.error) || '文件不存在'));
 			}
+			state.editorDirty = false;
 		};
 
 		const renderProfilesTables = () => {
@@ -1252,10 +1354,21 @@ return view.extend({
 									type: 'button',
 									className: 'cd-btn cd-btn-danger cd-btn-sm',
 									textContent: '删除',
+									disabled: isAct,
+									title: isAct ? '当前使用中，无法删除' : '删除此订阅',
 									onClick: async () => {
-										await api.deleteSubscription(s.id);
-										showToast('已删除订阅 ' + s.name);
-										await refreshProfiles();
+										if (isAct) {
+											showToast('当前使用中，无法删除该订阅，请先切换到其他配置');
+											return;
+										}
+										if (!window.confirm('确定要删除订阅「' + s.name + '」吗？此操作不可撤销。')) return;
+										const r = await api.deleteSubscription(s.id);
+										if (r && r.ok) {
+											showToast('已删除订阅 ' + s.name);
+											await refreshProfiles();
+										} else {
+											showToast('删除失败：' + ((r && r.error) || '删除失败'));
+										}
 									}
 								})
 							])
@@ -1299,10 +1412,21 @@ return view.extend({
 									type: 'button',
 									className: 'cd-btn cd-btn-danger cd-btn-sm',
 									textContent: '删除',
+									disabled: isAct,
+									title: isAct ? '当前使用中，无法删除' : '删除此配置文件',
 									onClick: async () => {
-										await api.deleteProfile(f.name);
-										showToast('已删除 ' + f.name);
-										await refreshProfiles();
+										if (isAct) {
+											showToast('当前使用中，无法删除该配置文件，请先切换到其他配置');
+											return;
+										}
+										if (!window.confirm('确定要删除本地配置「' + f.name + '」吗？此操作不可撤销。')) return;
+										const r = await api.deleteProfile(f.name);
+										if (r && r.ok) {
+											showToast('已删除 ' + f.name);
+											await refreshProfiles();
+										} else {
+											showToast('删除失败：' + ((r && r.error) || '删除失败'));
+										}
 									}
 								})
 							])
@@ -1383,6 +1507,8 @@ return view.extend({
 								onClick: async () => {
 									let n = newLocalName.value.trim() || 'local.yaml';
 									if (!/\.ya?ml$/i.test(n)) n += '.yaml';
+									const exists = (state.profiles.files || []).some((f) => String((f && f.name) || f).toLowerCase() === n.toLowerCase());
+									if (exists && !window.confirm('本地配置「' + n + '」已存在，确定要覆盖吗？')) return;
 									const sample = 'proxies: []\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,Proxy\n';
 									const r = await api.writeFile('profile', n, sample);
 									if (r && r.ok) {
@@ -1445,7 +1571,12 @@ return view.extend({
 									return;
 								}
 								const r = await api.writeFile(state.editorKind, state.editorName, refs.editorTextarea.value);
-								showToast(r && r.ok ? '已保存，可点击热重载生效' : '保存失败');
+								if (r && r.ok) {
+									state.editorDirty = false;
+									showToast('已保存，可点击热重载生效');
+								} else {
+									showToast('保存失败：' + ((r && r.error) || '保存失败'));
+								}
 							}
 						})
 					])
@@ -1483,8 +1614,16 @@ return view.extend({
 			custom_mixin: uci.get('concord', 'mixin', 'custom_mixin') === '1'
 		};
 
+		const syncModeUi = (mode) => {
+			const cur = String(mode || '').toLowerCase();
+			for (const k of Object.keys(modeChipEls)) modeChipEls[k].setAttribute('aria-pressed', k === cur ? 'true' : 'false');
+			draft.mode = cur;
+			if (pickerValueSpans.mode) pickerValueSpans.mode.textContent = optionLabel('mode', cur);
+		};
+
 		const makePickerRow = (label, hint, optionKey, draftKey, onExtra) => {
 			const valSpan = el('span', { textContent: optionLabel(optionKey, draft[draftKey]) });
+			pickerValueSpans[draftKey] = valSpan;
 			const trigger = el('button', {
 				type: 'button',
 				className: 'cd-picker-trigger',
@@ -1740,6 +1879,7 @@ return view.extend({
 		// In-place diff updater (ZERO DOM rebuild, ZERO flicker)
 		const applyStatusToDom = (st) => {
 			if (!st) return;
+			const wasRunning = !!state.status && !!state.status.running;
 			state.status = st;
 			const running = !!st.running;
 			refs.heroFigure.textContent = running ? '运行中' : '已停止';
@@ -1747,7 +1887,7 @@ return view.extend({
 				? ('运行时长 ' + fmtUptime(st.uptime_s) + '，当前模式 ' + String(st.mode || 'rule').toUpperCase())
 				: (st.core && st.core.installed ? '核心已就绪，选定配置后即可一键启动' : '尚未检测到 Concord 二进制，请先在下方下载核心');
 			refs.heroPill.textContent = running
-				? (st.hijacked ? '透明代理生效中' : '仅核心模式')
+				? (st.core_only ? '仅核心模式' : (st.hijacked ? '透明代理生效中' : '透明代理未生效（请查日志）'))
 				: (st.core_storage === 'tmpfs' ? '内存模式就绪' : '闪存模式就绪');
 
 			refs.statRss.textContent = running ? fmtKB(st.rss_kb) : '0 MB';
@@ -1771,6 +1911,8 @@ return view.extend({
 			} else {
 				refs.conflictBanner.hidden = true;
 			}
+
+			if (wasRunning !== running && state.tab === 'proxies') loadProxies();
 		};
 
 		const refreshStatus = async () => {
@@ -1796,11 +1938,24 @@ return view.extend({
 		// Periodic in-place polling
 		poll.add(refreshStatus, 4);
 
+		this._concordCleanup = () => {
+			poll.remove(refreshStatus);
+			document.removeEventListener('keydown', onDocumentKeydown);
+			clearTimeout(toastTimer);
+		};
+
 		return root;
 	},
 
 	getInitialTab: function() {
 		const h = (window.location.hash || '').replace(/^#/, '');
 		return TABS.some((t) => t.id === h) ? h : 'overview';
+	},
+
+	remove: function() {
+		if (this._concordCleanup) {
+			this._concordCleanup();
+			this._concordCleanup = null;
+		}
 	}
 });

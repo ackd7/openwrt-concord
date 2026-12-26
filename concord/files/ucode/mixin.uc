@@ -68,12 +68,12 @@ const fake_ip_filter = uci_array(uci.get('concord', 'mixin', 'fake_ip_filter'));
 // Shunt visual rules configuration
 const shunt_enabled = uci_bool(uci.get('concord', 'shunt', 'enabled'), true);
 const shunt_apply_mode = uci.get('concord', 'shunt', 'apply_mode') || 'prepend';
-const route_ads = uci.get('concord', 'shunt', 'route_ads') || 'FOLLOW';
+const route_ads = uci.get('concord', 'shunt', 'route_ads') || 'REJECT';
 const route_aigc = uci.get('concord', 'shunt', 'route_aigc') || 'FOLLOW';
 const route_streaming = uci.get('concord', 'shunt', 'route_streaming') || 'FOLLOW';
 const route_google = uci.get('concord', 'shunt', 'route_google') || 'FOLLOW';
 const route_telegram = uci.get('concord', 'shunt', 'route_telegram') || 'FOLLOW';
-const route_cn = uci.get('concord', 'shunt', 'route_cn') || 'FOLLOW';
+const route_cn = uci.get('concord', 'shunt', 'route_cn') || 'DIRECT';
 const route_default = uci.get('concord', 'shunt', 'route_default') || 'FOLLOW';
 const direct_domains = uci_array(uci.get('concord', 'shunt', 'direct_domains'));
 const direct_ips = uci_array(uci.get('concord', 'shunt', 'direct_ips'));
@@ -114,10 +114,114 @@ for (let i = 0; i < length(lines); i++) {
 	}
 }
 
+const seenGeneratedRules = {};
+const emittedRuleLines = {};
+const existingRuleLines = {};
+
+function trimRule(s) {
+	return trim('' + (s ?? ''));
+}
+
+function stripRuleControl(s) {
+	const str = '' + (s ?? '');
+	let out = '';
+	for (let i = 0; i < length(str); i++) {
+		const ch = substr(str, i, 1);
+		const o = ord(ch);
+		if (o == 9) out += ' ';
+		else if (o >= 0x20 && o != 0x7f) out += ch;
+	}
+	return out;
+}
+
+function stripRuleQuotes(s) {
+	let t = trim(s);
+	if (length(t) >= 2 && ((substr(t, 0, 1) == '"' && substr(t, -1) == '"') || (substr(t, 0, 1) == "'" && substr(t, -1) == "'")))
+		t = substr(t, 1, length(t) - 2);
+	return t;
+}
+
+function parseInlineRuleList(text) {
+	let t = trim(text ?? '');
+	if (t == '' || t == '~' || match(t, /^null$/i)) return [];
+	let bracketed = false;
+	if (substr(t, 0, 1) == '[' && substr(t, -1) == ']') {
+		bracketed = true;
+		t = trim(substr(t, 1, length(t) - 2));
+	}
+	if (t == '') return [];
+	if (!bracketed) {
+		const one = stripRuleQuotes(t);
+		return length(one) > 0 ? [ one ] : [];
+	}
+	const parts = [];
+	let cur = '', quote = '';
+	for (let i = 0; i < length(t); i++) {
+		const ch = substr(t, i, 1);
+		if (quote != '') {
+			cur += ch;
+			if (ch == quote) quote = '';
+			continue;
+		}
+		if (ch == '"' || ch == "'") { quote = ch; cur += ch; continue; }
+		if (ch == ',') { if (length(trim(cur)) > 0) push(parts, trim(cur)); cur = ''; continue; }
+		cur += ch;
+	}
+	if (length(trim(cur)) > 0) push(parts, trim(cur));
+	// An unquoted flow sequence like [MATCH,DIRECT] is a single Clash rule string,
+	// not two separate list entries.
+	if (index(t, '"') < 0 && index(t, "'") < 0 && length(parts) > 1)
+		return [ stripRuleControl(t) ];
+	const out = [];
+	for (let p in parts) {
+		const v = stripRuleQuotes(p);
+		if (length(v) > 0) push(out, v);
+	}
+	return out;
+}
+
+function addGeneratedRule(list, rule) {
+	const r = trimRule(stripRuleControl(rule));
+	if (length(r) == 0 || seenGeneratedRules[r]) return;
+	seenGeneratedRules[r] = true;
+	push(list, r);
+}
+
+function emitRuleLines(dest, rules, indent, skipExisting) {
+	for (let r in rules) {
+		const v = trimRule(stripRuleControl(r));
+		if (length(v) == 0) continue;
+		if (skipExisting && existingRuleLines[v]) continue;
+		if (emittedRuleLines[v]) continue;
+		emittedRuleLines[v] = true;
+		push(dest, `${indent}- ${v}`);
+	}
+}
+
+let rulesScan = false;
+for (let i = 0; i < length(lines); i++) {
+	const sl = lines[i];
+	const skm = match(sl, /^([A-Za-z0-9_-]+)[ \t]*:/);
+	if (skm) {
+		rulesScan = skm[1] == 'rules';
+		if (rulesScan) {
+			const rest = trim(substr(sl, length(skm[0])));
+			for (let r in parseInlineRuleList(rest)) existingRuleLines[r] = true;
+		}
+		continue;
+	}
+	if (rulesScan) {
+		const srm = match(sl, /^[ \t]*-[ \t]+(.+)$/);
+		if (srm) existingRuleLines[trimRule(stripRuleControl(srm[1]))] = true;
+		else if (trim(sl) != '' && !match(sl, /^[ \t]*#/)) rulesScan = false;
+	}
+}
+
 function resolveTarget(t) {
 	if (!t || t == 'FOLLOW' || t == 'OFF') return null;
 	if (validTargets[t]) return t;
-	return firstGroup != '' ? firstGroup : 'DIRECT';
+	warn(`[concord] warning: policy group "${t}" not found in proxy-groups; rule skipped\n`);
+	return null;
 }
 
 // Build shunt rules list
@@ -130,9 +234,9 @@ if (shunt_enabled) {
 		const cd = trim(d);
 		if (length(cd) == 0) continue;
 		if (index(cd, ',') >= 0) {
-			push(generatedPrepend, cd);
+			addGeneratedRule(generatedPrepend, cd);
 		} else {
-			push(generatedPrepend, `DOMAIN-SUFFIX,${cd},DIRECT`);
+			addGeneratedRule(generatedPrepend, `DOMAIN-SUFFIX,${cd},DIRECT`);
 		}
 	}
 
@@ -143,7 +247,7 @@ if (shunt_enabled) {
 		const isV6 = index(cip, ':') >= 0;
 		const hasMask = index(cip, '/') >= 0;
 		const cidr = hasMask ? cip : (isV6 ? `${cip}/128` : `${cip}/32`);
-		push(generatedPrepend, `${isV6 ? 'IP-CIDR6' : 'IP-CIDR'},${cidr},DIRECT,no-resolve`);
+		addGeneratedRule(generatedPrepend, `${isV6 ? 'IP-CIDR6' : 'IP-CIDR'},${cidr},DIRECT,no-resolve`);
 	}
 
 	// 3. User custom rules (format: TYPE,VALUE,TARGET)
@@ -155,7 +259,7 @@ if (shunt_enabled) {
 			const tgt = resolveTarget(trim(parts[2]));
 			if (tgt) {
 				parts[2] = tgt;
-				push(generatedPrepend, join(',', parts));
+				addGeneratedRule(generatedPrepend, join(',', parts));
 			}
 		}
 	}
@@ -165,62 +269,62 @@ if (shunt_enabled) {
 	for (let pd in proxy_domains) {
 		const cpd = trim(pd);
 		if (length(cpd) == 0) continue;
-		push(generatedPrepend, `DOMAIN-SUFFIX,${cpd},${proxyTarget}`);
+		addGeneratedRule(generatedPrepend, `DOMAIN-SUFFIX,${cpd},${proxyTarget}`);
 	}
 
 	// 5. Scene presets
 	const tAds = resolveTarget(route_ads);
 	if (tAds) {
-		push(generatedPrepend, `GEOSITE,category-ads-all,${tAds}`);
+		addGeneratedRule(generatedPrepend, `GEOSITE,category-ads-all,${tAds}`);
 	}
 
 	const tAigc = resolveTarget(route_aigc);
 	if (tAigc) {
-		push(generatedPrepend, `GEOSITE,openai,${tAigc}`);
-		push(generatedPrepend, `GEOSITE,anthropic,${tAigc}`);
-		push(generatedPrepend, `GEOSITE,google-gemini,${tAigc}`);
-		push(generatedPrepend, `DOMAIN-SUFFIX,chatgpt.com,${tAigc}`);
-		push(generatedPrepend, `DOMAIN-SUFFIX,claude.ai,${tAigc}`);
-		push(generatedPrepend, `DOMAIN-SUFFIX,perplexity.ai,${tAigc}`);
+		addGeneratedRule(generatedPrepend, `GEOSITE,openai,${tAigc}`);
+		addGeneratedRule(generatedPrepend, `GEOSITE,anthropic,${tAigc}`);
+		addGeneratedRule(generatedPrepend, `GEOSITE,google-gemini,${tAigc}`);
+		addGeneratedRule(generatedPrepend, `DOMAIN-SUFFIX,chatgpt.com,${tAigc}`);
+		addGeneratedRule(generatedPrepend, `DOMAIN-SUFFIX,claude.ai,${tAigc}`);
+		addGeneratedRule(generatedPrepend, `DOMAIN-SUFFIX,perplexity.ai,${tAigc}`);
 	}
 
 	const tStream = resolveTarget(route_streaming);
 	if (tStream) {
-		push(generatedPrepend, `GEOSITE,youtube,${tStream}`);
-		push(generatedPrepend, `GEOSITE,netflix,${tStream}`);
-		push(generatedPrepend, `GEOSITE,disney,${tStream}`);
-		push(generatedPrepend, `GEOSITE,tiktok,${tStream}`);
+		addGeneratedRule(generatedPrepend, `GEOSITE,youtube,${tStream}`);
+		addGeneratedRule(generatedPrepend, `GEOSITE,netflix,${tStream}`);
+		addGeneratedRule(generatedPrepend, `GEOSITE,disney,${tStream}`);
+		addGeneratedRule(generatedPrepend, `GEOSITE,tiktok,${tStream}`);
 	}
 
 	const tGoogle = resolveTarget(route_google);
 	if (tGoogle) {
-		push(generatedPrepend, `GEOSITE,google,${tGoogle}`);
-		push(generatedPrepend, `DOMAIN-SUFFIX,googleapis.com,${tGoogle}`);
-		push(generatedPrepend, `DOMAIN-SUFFIX,gstatic.com,${tGoogle}`);
+		addGeneratedRule(generatedPrepend, `GEOSITE,google,${tGoogle}`);
+		addGeneratedRule(generatedPrepend, `DOMAIN-SUFFIX,googleapis.com,${tGoogle}`);
+		addGeneratedRule(generatedPrepend, `DOMAIN-SUFFIX,gstatic.com,${tGoogle}`);
 	}
 
 	const tTg = resolveTarget(route_telegram);
 	if (tTg) {
-		push(generatedPrepend, `GEOSITE,telegram,${tTg}`);
-		push(generatedPrepend, `GEOIP,telegram,${tTg},no-resolve`);
+		addGeneratedRule(generatedPrepend, `GEOSITE,telegram,${tTg}`);
+		addGeneratedRule(generatedPrepend, `GEOIP,telegram,${tTg},no-resolve`);
 	}
 
 	const tCn = resolveTarget(route_cn);
 	if (tCn) {
 		if (shunt_apply_mode == 'override') {
-			push(generatedTail, `GEOSITE,cn,${tCn}`);
-			push(generatedTail, `GEOIP,private,${tCn},no-resolve`);
-			push(generatedTail, `GEOIP,CN,${tCn},no-resolve`);
+			addGeneratedRule(generatedTail, `GEOSITE,cn,${tCn}`);
+			addGeneratedRule(generatedTail, `GEOIP,private,${tCn},no-resolve`);
+			addGeneratedRule(generatedTail, `GEOIP,CN,${tCn},no-resolve`);
 		} else {
-			push(generatedPrepend, `GEOIP,private,${tCn},no-resolve`);
-			push(generatedPrepend, `GEOSITE,cn,${tCn}`);
-			push(generatedPrepend, `GEOIP,CN,${tCn},no-resolve`);
+			addGeneratedRule(generatedPrepend, `GEOIP,private,${tCn},no-resolve`);
+			addGeneratedRule(generatedPrepend, `GEOSITE,cn,${tCn}`);
+			addGeneratedRule(generatedPrepend, `GEOIP,CN,${tCn},no-resolve`);
 		}
 	}
 
 	if (shunt_apply_mode == 'override') {
 		const tDef = resolveTarget(route_default) || (firstGroup != '' ? firstGroup : 'DIRECT');
-		push(generatedTail, `MATCH,${tDef}`);
+		addGeneratedRule(generatedTail, `MATCH,${tDef}`);
 	}
 }
 
@@ -285,21 +389,34 @@ for (let i = 0; i < length(lines); i++) {
 			continue;
 		}
 		skipping = false;
-		push(kept, line);
 		if (k == 'rules' && !overrideAllRules && !insertedRules) {
-			// Detect existing sequence indentation under rules: (e.g. 0 spaces from PyYAML vs 2 spaces)
+			const inlineRaw = trim(substr(line, length(km[0])));
 			let ruleIndent = '  ';
-			for (let j = i + 1; j < length(lines); j++) {
-				const nl = lines[j];
-				if (nl == '' || match(nl, /^[ \t]*#/) || match(nl, /^[ \t]*$/)) continue;
-				const im = match(nl, /^([ \t]*)-/);
-				if (im) ruleIndent = im[1];
-				break;
+			if (inlineRaw == '') {
+				// Detect existing sequence indentation under rules: (e.g. 0 spaces from PyYAML vs 2 spaces)
+				for (let j = i + 1; j < length(lines); j++) {
+					const nl = lines[j];
+					if (nl == '' || match(nl, /^[ \t]*#/) || match(nl, /^[ \t]*$/)) continue;
+					const im = match(nl, /^([ \t]*)-/);
+					if (im) ruleIndent = im[1];
+					break;
+				}
+				push(kept, line);
+			} else {
+				// Normalize inline forms (rules: [] / rules: null / rules: [...]) to a block list
+				push(kept, 'rules:');
+				for (let r in parseInlineRuleList(inlineRaw)) {
+					if (emittedRuleLines[r]) continue;
+					emittedRuleLines[r] = true;
+					push(kept, `${ruleIndent}- ${r}`);
+				}
 			}
-			for (let r in mixinPrepend) push(kept, `${ruleIndent}- ${r}`);
-			for (let r in generatedPrepend) push(kept, `${ruleIndent}- ${r}`);
+			emitRuleLines(kept, mixinPrepend, ruleIndent, true);
+			emitRuleLines(kept, generatedPrepend, ruleIndent, true);
 			insertedRules = true;
+			continue;
 		}
+		push(kept, line);
 		continue;
 	}
 	if (skipping) {
@@ -315,9 +432,9 @@ for (let i = 0; i < length(lines); i++) {
 if (overrideAllRules || (!insertedRules && (length(mixinPrepend) > 0 || length(generatedPrepend) > 0))) {
 	push(kept, '');
 	push(kept, 'rules:');
-	for (let r in mixinPrepend) push(kept, `  - ${r}`);
-	for (let r in generatedPrepend) push(kept, `  - ${r}`);
-	for (let r in generatedTail) push(kept, `  - ${r}`);
+	emitRuleLines(kept, mixinPrepend, '  ', !overrideAllRules);
+	emitRuleLines(kept, generatedPrepend, '  ', !overrideAllRules);
+	emitRuleLines(kept, generatedTail, '  ', !overrideAllRules);
 	if (!overrideAllRules) {
 		const fallbackDef = firstGroup != '' ? firstGroup : 'DIRECT';
 		push(kept, `  - MATCH,${fallbackDef}`);
@@ -332,8 +449,8 @@ push(hdr, `redir-port: ${use_redirect ? redir_port : 0}`);
 push(hdr, `tproxy-port: ${use_tproxy ? tproxy_port : 0}`);
 push(hdr, `allow-lan: ${allow_lan ? 'true' : 'false'}`);
 push(hdr, `bind-address: ${allow_lan ? '"*"' : '"127.0.0.1"'}`);
-push(hdr, `mode: ${mode}`);
-push(hdr, `log-level: ${log_level}`);
+push(hdr, `mode: ${yaml_quote(mode)}`);
+push(hdr, `log-level: ${yaml_quote(log_level)}`);
 push(hdr, `ipv6: ${ipv6 ? 'true' : 'false'}`);
 push(hdr, `external-controller: ${yaml_quote(api_listen)}`);
 if (length(api_secret) > 0) {
@@ -363,7 +480,7 @@ if (overwrite_dns) {
 	push(hdr, '  enable: true');
 	push(hdr, `  ipv6: ${ipv6 ? 'true' : 'false'}`);
 	push(hdr, `  listen: "0.0.0.0:${dns_port}"`);
-	push(hdr, `  enhanced-mode: ${dns_mode}`);
+	push(hdr, `  enhanced-mode: ${yaml_quote(dns_mode)}`);
 	if (dns_mode == 'fake-ip') {
 		push(hdr, `  fake-ip-range: ${yaml_quote(fake_ip_range)}`);
 		if (ipv6 && length(fake_ip6_range) > 0) {

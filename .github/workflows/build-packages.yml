@@ -1,4 +1,4 @@
-name: Build OpenWrt Packages (apk & ipk)
+name: Build OpenWrt Feed Packages (apk & ipk)
 
 on:
   push:
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.target_name }})
+    name: Build Feed (${{ matrix.target_name }})
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -56,27 +56,31 @@ jobs:
           esac
           rm -f sdk_archive
 
-      - name: Prepare feeds and link packages
+      - name: Register repository as OpenWrt feed and install packages
         working-directory: sdk
         run: |
-          ./scripts/feeds update base luci
+          cp feeds.conf.default feeds.conf
+          echo "src-link concord $GITHUB_WORKSPACE" >> feeds.conf
+          ./scripts/feeds update base luci concord
+          ./scripts/feeds list -r concord
           ./scripts/feeds install luci-base
-          ln -s "$GITHUB_WORKSPACE/concord" package/concord
-          ln -s "$GITHUB_WORKSPACE/luci-app-concord" package/luci-app-concord
+          ./scripts/feeds install -a -p concord
 
-      - name: Compile concord and luci-app-concord
+      - name: Compile feed packages (concord, concord-core, luci-app-concord)
         working-directory: sdk
         run: |
+          printf 'CONFIG_ALL=n\nCONFIG_ALL_KMODS=n\nCONFIG_ALL_NONSHARED=n\nCONFIG_PACKAGE_concord=m\nCONFIG_PACKAGE_concord-core=m\nCONFIG_PACKAGE_luci-app-concord=m\nCONFIG_PACKAGE_luci-i18n-concord-zh-cn=m\n' > .config
           make defconfig
-          make package/concord/compile V=s
-          make package/luci-app-concord/compile V=s
+          make package/feeds/concord/concord/compile V=s -j$(nproc)
+          make package/feeds/concord/concord-core/compile V=s -j$(nproc)
+          make package/feeds/concord/luci-app-concord/compile V=s -j$(nproc)
 
       - name: Collect built packages
         run: |
           mkdir -p out
           find sdk/bin -type f -name "*concord*.${{ matrix.pkg_ext }}" -exec cp -v {} out/ \;
-          ls -la out
-          test "$(ls -1 out | wc -l)" -ge 2
+          ls -lh out
+          test "$(ls -1 out | wc -l)" -ge 3
 
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4

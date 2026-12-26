@@ -7,7 +7,17 @@ CUR_SECRET="$(uci -q get concord.core.api_secret || echo '')"
 if [ -z "$CUR_SECRET" ]; then
 	NEW_SECRET="$(head -c 16 /dev/urandom | md5sum | cut -c1-16 2>/dev/null || echo 'concord-secret')"
 	uci -q set "concord.core.api_secret=${NEW_SECRET}"
-	uci -q commit concord
 fi
+
+# Auto-detect built-in concord-core binary at /usr/bin/concord
+if [ -x /usr/bin/concord ]; then
+	CUR_PATH="$(uci -q get concord.config.core_path || echo '')"
+	if [ -z "$CUR_PATH" ] || [ "$CUR_PATH" = "/tmp/concord/concord" ]; then
+		uci -q set concord.config.core_storage='persistent'
+		uci -q set concord.config.core_path='/usr/bin/concord'
+	fi
+fi
+
+uci -q commit concord
 
 exit 0
