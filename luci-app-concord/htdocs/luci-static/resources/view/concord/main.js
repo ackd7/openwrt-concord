@@ -2267,15 +2267,28 @@ return view.extend({
 			}
 		};
 
-		const refreshStatus = async () => {
-			const st = await api.status().catch(() => null);
-			if (st) {
-				applyStatusToDom(st);
-				if (state.tab === 'proxies' && state.proxiesView === 'connections' && st.running) {
-					loadConnections(true);
+		let pollInFlight = false;
+		const refreshStatus = async (force) => {
+			if (pollInFlight) return;
+			if (!force && document.hidden) return;
+			pollInFlight = true;
+			try {
+				const st = await api.status().catch(() => null);
+				if (st) {
+					applyStatusToDom(st);
+					if (state.tab === 'proxies' && state.proxiesView === 'connections' && st.running) {
+						loadConnections(true);
+					}
 				}
+			} finally {
+				pollInFlight = false;
 			}
 		};
+
+		const onVisibilityChange = () => {
+			if (!document.hidden) refreshStatus(true);
+		};
+		document.addEventListener('visibilitychange', onVisibilityChange);
 
 		// Assemble root
 		root.appendChild(topbar);
@@ -2293,11 +2306,13 @@ return view.extend({
 		if (state.tab === 'proxies') loadProxies();
 		if (state.tab === 'logs') refreshLogs();
 
-		// Periodic in-place polling
-		poll.add(refreshStatus, 4);
+		// Periodic in-place polling (paused when browser tab is hidden)
+		const pollTick = () => refreshStatus(false);
+		poll.add(pollTick, 4);
 
 		this._concordCleanup = () => {
-			poll.remove(refreshStatus);
+			poll.remove(pollTick);
+			document.removeEventListener('visibilitychange', onVisibilityChange);
 			document.removeEventListener('keydown', onDocumentKeydown);
 			clearTimeout(toastTimer);
 		};

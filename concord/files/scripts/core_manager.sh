@@ -61,7 +61,7 @@ cmd_status() {
 	tmp_kb="$(get_tmp_free_kb)"
 	if [ -x "$bin" ]; then
 		installed=1
-		ver="$("$bin" --version 2>/dev/null | head -n 1 | tr -d '\r\n')"
+		ver="$(LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" "$bin" --version 2>/dev/null | head -n 1 | tr -d '\r\n')"
 		size_kb="$(du -k "$bin" 2>/dev/null | awk '{print $1}')"
 	fi
 	# Emit strict JSON via ucode %J so paths/versions with quotes or control chars cannot break it
@@ -243,7 +243,7 @@ cmd_download() {
 
 	chmod +x "$candidate"
 	local ver
-	ver="$("$candidate" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
+	ver="$(LD_LIBRARY_PATH="$(dirname "$candidate"):/usr/lib:/lib" "$candidate" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
 	if [ -z "$ver" ]; then
 		concord_log "Core" "New binary failed --version verification; keeping the existing installation."
 		rm -rf /tmp/concord/dl/*

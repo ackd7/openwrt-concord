@@ -5,11 +5,10 @@
 [ "$ACTION" = "ifup" ] || exit 0
 [ -f "$HIJACKED_FLAG_PATH" ] || exit 0
 
-# Re-apply nftables set safely when LAN interface address/device changes
+# Re-apply nftables table atomically when LAN interface address/device changes
 if [ "$INTERFACE" = "lan" ]; then
 	tmp_nft="/tmp/concord/hotplug.nft.$$"
 	if utpl -S "$HIJACK_UT" > "$tmp_nft" 2>/dev/null && nft -c -f "$tmp_nft" >/dev/null 2>&1; then
-		nft delete table inet concord 2>/dev/null || true
 		nft -f "$tmp_nft" 2>/dev/null || true
 	fi
 	rm -f "$tmp_nft"

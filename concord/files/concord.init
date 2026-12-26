@@ -476,13 +476,15 @@ service_started() {
 		ip -6 route replace "$fake_ip6_range" dev "$dummy_device" 2>/dev/null || true
 	fi
 
-	# Load nftables hijack table atomically
-	nft delete table inet concord 2>/dev/null || true
-	if utpl -S "$HIJACK_UT" | nft -f -; then
+	# Load nftables hijack table atomically (pre-validated before kernel commit)
+	local tmp_nft="/tmp/concord/hijack.nft.$$"
+	if utpl -S "$HIJACK_UT" > "$tmp_nft" && nft -c -f "$tmp_nft" && nft -f "$tmp_nft"; then
+		rm -f "$tmp_nft"
 		touch "$HIJACKED_FLAG_PATH"
 		hijack_state_signature > "$HIJACK_STATE_PATH"
 		concord_log "Proxy" "nftables hijack active (TCP:${tcp_mode}, UDP:${udp_mode})."
 	else
+		rm -f "$tmp_nft"
 		concord_log "Proxy" "Failed to apply nftables rules from hijack.ut."
 		return 1
 	fi
@@ -567,13 +569,15 @@ reload_service() {
 		bin="$(concord_resolve_binary)"
 		if is_safe_core_path "$bin" && { [ "$test_prof" != 1 ] || LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" "$bin" -t -c "$RUN_PROFILE_PATH" </dev/null >/dev/null 2>&1; }; then
 			kill -HUP "$(cat "$PID_FILE_PATH")" 2>/dev/null || true
-			# Refresh nftables rules in case routing options changed
-			nft delete table inet concord 2>/dev/null || true
-			if utpl -S "$HIJACK_UT" | nft -f -; then
+			# Atomically refresh nftables rules (zero-gap kernel transaction after nft -c)
+			local tmp_nft="/tmp/concord/reload.nft.$$"
+			if utpl -S "$HIJACK_UT" > "$tmp_nft" && nft -c -f "$tmp_nft" && nft -f "$tmp_nft"; then
+				rm -f "$tmp_nft"
 				sync_cron
 				concord_log "App" "Fast reloaded via SIGHUP."
 				return 0
 			fi
+			rm -f "$tmp_nft"
 			concord_log "Proxy" "Fast reload nftables refresh failed; falling back to full restart."
 		fi
 	fi

@@ -3,7 +3,7 @@
 
 'use strict';
 
-import { access, lsdir, readfile, writefile, unlink, popen, stat } from 'fs';
+import { access, lsdir, readfile, writefile, unlink, popen, stat, statvfs } from 'fs';
 import { cursor } from 'uci';
 import { shellquote, get_process_rss_kb, read_tail } from '/etc/concord/ucode/include.uc';
 
@@ -51,33 +51,95 @@ function new_subscription_id(uci) {
 	return null;
 }
 
-function get_core_status() {
-	const p = popen('/etc/concord/scripts/core_manager.sh status 2>/dev/null');
-	if (!p) return { installed: 0 };
-	const out = trim(p.read('all') || '');
-	p.close();
-	try {
-		return json(out);
-	} catch (e) {
-		return { installed: 0, error: out };
+let cached_target = null;
+let cached_app_version = null;
+let cached_core_ver_key = '';
+let cached_core_ver = '';
+
+function detect_target_cached() {
+	if (cached_target != null) return cached_target;
+	const p = popen('uname -m 2>/dev/null');
+	const arch = p ? trim(p.read('all') || '') : '';
+	if (p) p.close();
+	if (arch == 'aarch64' || arch == 'arm64') cached_target = 'aarch64-unknown-linux-musl';
+	else if (arch == 'x86_64' || arch == 'amd64') cached_target = 'x86_64-unknown-linux-musl';
+	else cached_target = '';
+	return cached_target;
+}
+
+function free_kb_of(path) {
+	const sv = statvfs(path);
+	if (!sv || !sv.bavail || !sv.frsize) return 0;
+	return int((sv.bavail * sv.frsize) / 1024);
+}
+
+function get_core_status(uci) {
+	const c = uci || cursor();
+	if (!uci) c.load('concord');
+	const storage = c.get('concord', 'config', 'core_storage') || 'tmpfs';
+	let bin = c.get('concord', 'config', 'core_path') || '';
+	if (!bin) bin = storage == 'persistent' ? '/usr/bin/concord' : '/tmp/concord/concord';
+
+	const overlay_kb = free_kb_of('/overlay') || free_kb_of('/');
+	const tmp_kb = free_kb_of('/tmp');
+	const st = access(bin, 'x') ? stat(bin) : null;
+	let installed = 0;
+	let size_kb = 0;
+	let ver = '';
+
+	if (st && st.type == 'file') {
+		installed = 1;
+		size_kb = int(((st.size || 0) + 1023) / 1024);
+		const key = `${bin}|${st.mtime || 0}|${st.size || 0}`;
+		if (key == cached_core_ver_key) {
+			ver = cached_core_ver;
+		} else {
+			const dir = replace(bin, /\/[^\/]+$/, '') || '/';
+			const p = popen(`LD_LIBRARY_PATH=${shellquote(dir + ':/usr/lib:/lib')} ${shellquote(bin)} --version 2>/dev/null`);
+			if (p) {
+				const raw = trim(p.read('all') || '');
+				p.close();
+				ver = trim(split(replace(raw, /\r\n/g, '\n'), '\n')[0] || '');
+			}
+			cached_core_ver_key = key;
+			cached_core_ver = ver;
+		}
 	}
+
+	return {
+		installed: installed,
+		path: bin,
+		target: detect_target_cached(),
+		version: ver,
+		size_kb: size_kb,
+		overlay_free_kb: overlay_kb,
+		tmp_free_kb: tmp_kb
+	};
 }
 
 function get_app_version() {
+	if (cached_app_version != null) return cached_app_version;
 	let p = null;
-	if (system('command -v apk >/dev/null 2>&1') == 0) {
+	if (access('/usr/bin/apk', 'x')) {
 		p = popen("apk list -I luci-app-concord 2>/dev/null | awk 'NR==1{print $1}'");
-	} else if (system('command -v opkg >/dev/null 2>&1') == 0) {
+	} else if (access('/bin/opkg', 'x')) {
 		p = popen("opkg list-installed luci-app-concord 2>/dev/null | awk 'NR==1{print $3}'");
 	}
-	if (!p) return '1.0.0';
-	const out = trim(p.read('all') || '');
-	p.close();
-	return length(out) > 0 ? out : '1.0.0';
+	let out = '';
+	if (p) {
+		out = trim(p.read('all') || '');
+		p.close();
+	}
+	cached_app_version = length(out) > 0 ? out : '1.0.0';
+	return cached_app_version;
 }
 
 function check_passwall_conflict() {
-	return system("nft list tables 2>/dev/null | grep -q 'table inet passwall'") == 0;
+	const p = popen('nft list tables 2>/dev/null');
+	if (!p) return false;
+	const out = p.read('all') || '';
+	p.close();
+	return index(out, 'table inet passwall') >= 0;
 }
 
 function clash_api(method, path, query, body) {
@@ -133,7 +195,9 @@ const methods = {
 			const running = pid > 0;
 			const rss_kb = running ? get_process_rss_kb(pid) : 0;
 			const hijacked = running && (access(HIJACK_FLAG, 'r') == true);
-			const core = get_core_status();
+			const uci = cursor();
+			uci.load('concord');
+			const core = get_core_status(uci);
 			const passwall_active = check_passwall_conflict();
 
 			let uptime_s = 0;
@@ -144,8 +208,6 @@ const methods = {
 				}
 			}
 
-			const uci = cursor();
-			uci.load('concord');
 			const api_listen_raw = uci.get('concord', 'core', 'api_listen') || '127.0.0.1:9090';
 			const api_lan_access = uci.get('concord', 'core', 'api_lan_access') == '1';
 			const api_listen = api_lan_access ? replace(api_listen_raw, /^127\.0\.0\.1:/, '0.0.0.0:') : api_listen_raw;

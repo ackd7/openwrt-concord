@@ -167,7 +167,13 @@
 	const has_cn4 = bypass_china_ip && access('/etc/concord/nftables/china_ip.nft', 'r');
 	const has_cn6 = bypass_china_ip6 && access('/etc/concord/nftables/china_ip6.nft', 'r');
 	const has_acl = (lan_acl_mode == 'bypass' || lan_acl_mode == 'only') && (length(lan_acl_ips) > 0 || length(lan_acl_macs) > 0);
+	const mangle_tcp = (tcp_mode == 'tproxy' || tcp_mode == 'tun');
+	const mangle_udp = (udp_mode == 'tproxy' || udp_mode == 'tun' || drop_quic_443);
+	const need_mangle = mangle_tcp || mangle_udp;
 -%}
+
+table inet concord
+delete table inet concord
 
 table inet concord {
 	set proxy_nfproto {
@@ -313,11 +319,22 @@ table inet concord {
 		{% endif %}
 	}
 
+	{% if (need_mangle): %}
 	chain mangle_prerouting_lan {
 		type filter hook prerouting priority mangle; policy accept;
 		iifname != @lan_devices return
+		{% if (mangle_tcp && mangle_udp): %}
+		meta l4proto != { tcp, udp } return
+		{% elif (mangle_tcp): %}
+		meta l4proto != tcp return
+		{% else %}
+		meta l4proto != udp return
+		{% endif %}
 		{% if (lan_acl_mode == 'only' && !has_acl): %}
 		return
+		{% endif %}
+		{% if (tcp_mode == 'tproxy'): %}
+		meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set meta mark & {{ tproxy_fw_umask }} | {{ tproxy_fw_mark }} counter accept
 		{% endif %}
 		{% if (has_acl && lan_acl_mode == 'bypass'): %}
 		{% if (length(lan_acl_ips) > 0): %}
@@ -335,9 +352,9 @@ table inet concord {
 		ether saddr != @lan_acl_macs return
 		{% endif %}
 		{% endif %}
+		ct direction reply return
 		meta nfproto != @proxy_nfproto return
 		fib daddr type { local, broadcast, anycast, multicast } return
-		ct direction reply return
 		{% if (length(dns_nfproto) > 0): %}
 		meta nfproto @dns_nfproto meta l4proto { tcp, udp } th dport 53 return
 		{% endif %}
@@ -383,6 +400,7 @@ table inet concord {
 		meta l4proto udp meta mark set meta mark & {{ tun_fw_umask }} | {{ tun_fw_mark }} counter accept
 		{% endif %}
 	}
+	{% endif %}
 	{% endif %}
 
 	{% if (router_proxy): %}
@@ -435,12 +453,20 @@ table inet concord {
 		{% endif %}
 	}
 
+	{% if (need_mangle): %}
 	chain mangle_output {
 		type route hook output priority mangle; policy accept;
 		meta mark == {{ routing_mark_hex }} return
+		{% if (mangle_tcp && mangle_udp): %}
+		meta l4proto != { tcp, udp } return
+		{% elif (mangle_tcp): %}
+		meta l4proto != tcp return
+		{% else %}
+		meta l4proto != udp return
+		{% endif %}
+		ct direction reply return
 		meta nfproto != @proxy_nfproto return
 		fib daddr type { local, broadcast, anycast, multicast } return
-		ct direction reply return
 		{% if (length(dns_nfproto) > 0): %}
 		meta nfproto @dns_nfproto meta l4proto { tcp, udp } th dport 53 return
 		{% endif %}
@@ -486,6 +512,7 @@ table inet concord {
 		meta l4proto udp meta mark set meta mark & {{ tun_fw_umask }} | {{ tun_fw_mark }} counter accept
 		{% endif %}
 	}
+	{% endif %}
 	{% endif %}
 }
 
