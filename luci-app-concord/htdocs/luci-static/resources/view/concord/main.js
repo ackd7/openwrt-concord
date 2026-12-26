@@ -113,18 +113,19 @@ function fmtUptime(s) {
 
 function injectStyles() {
 	const base = (typeof L !== 'undefined' && L.resource) ? L.resource('concord') : '/luci-static/resources/concord';
+	const ver = '?v=20261226b';
 	if (!document.getElementById('concord-tokens-css')) {
 		const l1 = document.createElement('link');
 		l1.id = 'concord-tokens-css';
 		l1.rel = 'stylesheet';
-		l1.href = base + '/tokens.css';
+		l1.href = base + '/tokens.css' + ver;
 		document.head.appendChild(l1);
 	}
 	if (!document.getElementById('concord-app-css')) {
 		const l2 = document.createElement('link');
 		l2.id = 'concord-app-css';
 		l2.rel = 'stylesheet';
-		l2.href = base + '/app.css';
+		l2.href = base + '/app.css' + ver;
 		document.head.appendChild(l2);
 	}
 }
