@@ -209,6 +209,7 @@ return view.extend({
 			proxies: null,
 			proxiesLoading: false,
 			proxiesError: '',
+			groupDelayCache: {},
 			connections: null,
 			connectionsLoading: false,
 			connectionsError: '',
@@ -676,13 +677,29 @@ return view.extend({
 			textContent: '测当前组延迟',
 			onClick: async () => {
 				if (!state.selectedGroup) return;
+				const gname = state.selectedGroup;
 				refs.btnTestGroup.disabled = true;
-				showToast('正在测试代理组延迟：' + state.selectedGroup);
+				showToast('正在测试代理组延迟：' + gname + '（大分组并发 10 路，请稍候）');
 				try {
-					const r = await api.clashApi('GET', '/group/' + encodeURIComponent(state.selectedGroup) + '/delay', 'timeout=5000&url=https://www.gstatic.com/generate_204', '');
+					const r = await api.clashApi('GET', '/group/' + encodeURIComponent(gname) + '/delay', 'timeout=3000&url=https://www.gstatic.com/generate_204', '');
 					if (r && r.ok) {
+						const map = (r.data && typeof r.data === 'object') ? r.data : {};
+						const all = (state.proxies && state.proxies.proxies) || {};
+						const curGrp = all[gname];
+						const members = (curGrp && Array.isArray(curGrp.all)) ? curGrp.all : [];
+						let okCnt = 0;
+						for (const mn of members) {
+							const d = Number(map[mn]);
+							if (d > 0) {
+								state.groupDelayCache[mn] = d;
+								okCnt++;
+							} else {
+								state.groupDelayCache[mn] = 0;
+							}
+						}
 						await loadProxies();
-						showToast('测速完成');
+						const failCnt = Math.max(0, members.length - okCnt);
+						showToast(gname + ' 测速完成：可用 ' + okCnt + '，超时 ' + failCnt);
 					} else {
 						const detail = (r && r.data && (r.data.message || r.data.error)) || (r && r.raw) || '';
 						showToast('测速失败（HTTP ' + ((r && r.status) || 0) + '）' + (detail ? '：' + String(detail).slice(0, 80) : ''));
@@ -768,7 +785,15 @@ return view.extend({
 			for (const memberName of grp.all) {
 				const m = all[memberName] || { name: memberName, type: 'Node', history: [] };
 				const hist = Array.isArray(m.history) && m.history.length > 0 ? m.history[m.history.length - 1] : null;
-				const delayTxt = hist && hist.delay > 0 ? hist.delay + ' ms' : '未测';
+				const hasCached = Object.prototype.hasOwnProperty.call(state.groupDelayCache, memberName);
+				let delayTxt = '未测';
+				if (hist && hist.delay > 0) {
+					delayTxt = hist.delay + ' ms';
+				} else if (hasCached && state.groupDelayCache[memberName] > 0) {
+					delayTxt = state.groupDelayCache[memberName] + ' ms';
+				} else if ((hist && hist.delay === 0) || (hasCached && state.groupDelayCache[memberName] === 0)) {
+					delayTxt = '超时';
+				}
 				const selected = grp.now === memberName;
 				const canSelect = grp.type === 'Selector' || grp.type === 'Smart';
 				const btn = el('button', {

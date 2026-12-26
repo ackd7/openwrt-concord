@@ -155,7 +155,7 @@ function clash_api(method, path, query, body) {
 		url += (index(url, '?') >= 0 ? '&' : '?') + query;
 	}
 
-	const max_time = index(path || '', '/delay') >= 0 ? 45 : 15;
+	const max_time = index(path || '', '/delay') >= 0 ? 90 : 15;
 	let cmd = `curl -sS --connect-timeout 3 --max-time ${max_time} -X ${shellquote(method || 'GET')}`;
 	if (length(secret) > 0) {
 		cmd += ` -H ${shellquote('Authorization: Bearer ' + secret)}`;
