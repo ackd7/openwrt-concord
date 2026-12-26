@@ -82,6 +82,16 @@ const PICKER_OPTIONS = {
 		{ value: 'IP-CIDR6', label: 'IPv6 网段 (IP-CIDR6)', desc: '如 240e::/16' },
 		{ value: 'GEOIP', label: '国家 IP 库 (GEOIP)', desc: '如 CN / US / JP / telegram' },
 		{ value: 'DST-PORT', label: '目标端口 (DST-PORT)', desc: '按目标端口分流，如 22 或 443' }
+	],
+	sub_update_cron: [
+		{ value: '30 3 * * *', label: '每天 03:30', desc: '凌晨低峰期每日自动拉取（Cron: 30 3 * * *）' },
+		{ value: '0 4 * * *', label: '每天 04:00', desc: '每日凌晨 4 点自动拉取（Cron: 0 4 * * *）' },
+		{ value: '0 0 * * *', label: '每天 00:00', desc: '每日零点自动拉取（Cron: 0 0 * * *）' },
+		{ value: '0 */12 * * *', label: '每 12 小时', desc: '每半天自动更新一次（Cron: 0 */12 * * *）' },
+		{ value: '0 */6 * * *', label: '每 6 小时', desc: '高频订阅适用（Cron: 0 */6 * * *）' },
+		{ value: '30 3 * * 1', label: '每周一 03:30', desc: '每周一凌晨更新一次（Cron: 30 3 * * 1）' },
+		{ value: '30 3 * * 0', label: '每周日 03:30', desc: '每周日凌晨更新一次（Cron: 30 3 * * 0）' },
+		{ value: '__custom__', label: '自定义 Cron 表达式...', desc: '手动输入标准 5 段 Cron（分 时 日 月 周）' }
 	]
 };
 
@@ -113,7 +123,7 @@ function fmtUptime(s) {
 
 function injectStyles() {
 	const base = (typeof L !== 'undefined' && L.resource) ? L.resource('concord') : '/luci-static/resources/concord';
-	const ver = '?v=20261226b';
+	const ver = '?v=20261226c';
 	if (!document.getElementById('concord-tokens-css')) {
 		const l1 = document.createElement('link');
 		l1.id = 'concord-tokens-css';
@@ -199,7 +209,6 @@ return view.extend({
 			proxies: null,
 			proxiesLoading: false,
 			proxiesError: '',
-			proxiesView: 'groups',
 			connections: null,
 			connectionsLoading: false,
 			connectionsError: '',
@@ -348,8 +357,8 @@ return view.extend({
 				panels[t.id].classList.toggle('is-active', active);
 			}
 			if (tabId === 'proxies') {
-				if (state.proxiesView === 'connections') loadConnections(false);
-				else loadProxies();
+				loadProxies();
+				loadConnections(false);
 			}
 			if (tabId === 'shunt') refreshProfileGroups();
 			if (tabId === 'profiles') refreshProfiles();
@@ -647,7 +656,7 @@ return view.extend({
 
 		refs.groupTabs = el('div', { className: 'cd-chip-row' });
 		refs.proxyBody = el('div', { className: 'cd-card-stack' });
-		refs.connSection = el('div', { className: 'cd-card-stack', hidden: true });
+		refs.connSection = el('div', { className: 'cd-card-stack' });
 		refs.connSummary = el('div', { className: 'cd-chip-row' });
 		refs.connFilterInput = el('input', {
 			type: 'text',
@@ -660,34 +669,6 @@ return view.extend({
 		});
 		refs.connTbody = el('tbody');
 		refs.connStateWrap = el('div');
-
-		const proxySubTabBtns = {};
-		const switchProxiesView = (sub) => {
-			state.proxiesView = sub;
-			for (const k of Object.keys(proxySubTabBtns)) {
-				proxySubTabBtns[k].setAttribute('aria-pressed', k === sub ? 'true' : 'false');
-			}
-			const isConn = sub === 'connections';
-			refs.groupTabs.hidden = isConn;
-			refs.proxyBody.hidden = isConn;
-			refs.connSection.hidden = !isConn;
-			if (isConn) loadConnections(false);
-			else loadProxies();
-		};
-		refs.proxySubTabs = el('div', { className: 'cd-chip-row' }, [
-			{ id: 'groups', label: '策略组与节点' },
-			{ id: 'connections', label: '实时连接监控' }
-		].map((st) => {
-			const b = el('button', {
-				type: 'button',
-				className: 'cd-chip',
-				'aria-pressed': state.proxiesView === st.id ? 'true' : 'false',
-				textContent: st.label,
-				onClick: () => switchProxiesView(st.id)
-			});
-			proxySubTabBtns[st.id] = b;
-			return b;
-		}));
 
 		refs.btnTestGroup = el('button', {
 			type: 'button',
@@ -1022,18 +1003,27 @@ return view.extend({
 		refs.connSection.appendChild(refs.connTableWrap);
 
 		panels.proxies = el('div', { className: 'cd-panel' + (state.tab === 'proxies' ? ' is-active' : '') }, [
-			el('section', { className: 'cd-card cd-card-stack' }, [
-				el('div', { className: 'cd-card-head' }, [
-					el('div', null, [
-						el('h2', { className: 'cd-card-title', textContent: '代理节点与实时连接' }),
-						el('p', { className: 'cd-card-desc', textContent: '经由本机 ubus 安全访问 Concord 控制接口，支持策略组切换、延迟测速与实时连接管理。' })
+			el('div', { className: 'cd-card-stack' }, [
+				el('section', { className: 'cd-card cd-card-stack' }, [
+					el('div', { className: 'cd-card-head' }, [
+						el('div', null, [
+							el('h2', { className: 'cd-card-title', textContent: '策略组与节点' }),
+							el('p', { className: 'cd-card-desc', textContent: '经由本机 ubus 安全访问 Concord 控制接口，支持策略组切换与节点延迟测速。' })
+						]),
+						refs.proxyModeChips
 					]),
-					refs.proxyModeChips
+					refs.groupTabs,
+					refs.proxyBody
 				]),
-				refs.proxySubTabs,
-				refs.groupTabs,
-				refs.proxyBody,
-				refs.connSection
+				el('section', { className: 'cd-card cd-card-stack' }, [
+					el('div', { className: 'cd-card-head', style: 'margin-bottom:0' }, [
+						el('div', null, [
+							el('h2', { className: 'cd-card-title', textContent: '实时连接监控' }),
+							el('p', { className: 'cd-card-desc', textContent: '实时展示活跃连接、命中规则、出站链路与流量统计，支持筛选与一键断连。' })
+						])
+					]),
+					refs.connSection
+				])
 			])
 		]);
 
@@ -1607,18 +1597,62 @@ return view.extend({
 			state.editorDirty = false;
 		};
 
+		const formatSubCronLabel = (expr) => {
+			const val = String(expr || '30 3 * * *').trim();
+			const hit = (PICKER_OPTIONS.sub_update_cron || []).find((o) => o.value === val);
+			return hit ? hit.label : val;
+		};
+
 		const renderProfilesTables = () => {
 			const active = state.profiles.active || '';
 			refs.subsTbody.innerHTML = '';
 			const subs = state.profiles.subscriptions || [];
 			if (subs.length === 0) {
 				refs.subsTbody.appendChild(el('tr', null, [
-					el('td', { colSpan: '5', textContent: '暂无远程订阅，可在上方添加（新增订阅默认关闭自动更新，可按订阅单独开启）。' })
+					el('td', { colSpan: '5', textContent: '暂无远程订阅，可在上方添加（新增订阅默认关闭自动更新，可按订阅独立开关并自选更新时间）。' })
 				]));
 			} else {
 				for (const s of subs) {
 					const key = 'subscription:' + s.id;
 					const isAct = active === key;
+					const curCron = s.update_cron || '30 3 * * *';
+					const cronLbl = el('span', { textContent: formatSubCronLabel(curCron) });
+					const cronBtn = el('button', {
+						type: 'button',
+						className: 'cd-picker-trigger cd-picker-trigger-sm',
+						title: '设置订阅「' + s.name + '」的定时更新时间',
+						onClick: () => {
+							openPicker('订阅「' + s.name + '」更新时间', PICKER_OPTIONS.sub_update_cron, s.update_cron || '30 3 * * *', async (v) => {
+								let nextCron = v;
+								if (v === '__custom__') {
+									const entered = window.prompt('请输入标准 5 段 Cron 表达式（分 时 日 月 周），例如 30 3 * * *：', s.update_cron || '30 3 * * *');
+									if (entered == null) return;
+									nextCron = entered.trim();
+									if (!/^[0-9*,/-]+(\s+[0-9*,/-]+){4}$/.test(nextCron)) {
+										showToast('Cron 格式无效，请输入标准 5 段表达式');
+										return;
+									}
+								}
+								cronBtn.disabled = true;
+								const r = await api.saveSubscription({
+									id: s.id,
+									name: s.name,
+									url: s.url,
+									user_agent: s.user_agent || 'clash.meta',
+									auto_update: !!s.auto_update,
+									update_cron: nextCron
+								});
+								cronBtn.disabled = false;
+								if (r && r.ok) {
+									s.update_cron = nextCron;
+									cronLbl.textContent = formatSubCronLabel(nextCron);
+									showToast('订阅「' + s.name + '」更新时间已设为：' + formatSubCronLabel(nextCron) + (s.auto_update ? '' : '（开启左侧开关后生效）'));
+								} else {
+									showToast('保存更新时间失败：' + ((r && r.error) || '未知错误'));
+								}
+							});
+						}
+					}, [cronLbl, el('span', { innerHTML: ICONS.chevron })]);
 					const autoSw = el('button', {
 						type: 'button',
 						role: 'switch',
@@ -1633,13 +1667,14 @@ return view.extend({
 								name: s.name,
 								url: s.url,
 								user_agent: s.user_agent || 'clash.meta',
-								auto_update: next
+								auto_update: next,
+								update_cron: s.update_cron || '30 3 * * *'
 							});
 							autoSw.disabled = false;
 							if (r && r.ok) {
 								s.auto_update = next;
 								autoSw.setAttribute('aria-checked', next ? 'true' : 'false');
-								showToast((next ? '已开启' : '已关闭') + '订阅「' + s.name + '」的定时自动更新');
+								showToast((next ? '已开启' : '已关闭') + '订阅「' + s.name + '」的定时更新（' + formatSubCronLabel(s.update_cron) + '）');
 							} else {
 								showToast('更新自动订阅开关失败');
 							}
@@ -1652,7 +1687,9 @@ return view.extend({
 						]),
 						el('td', { className: 'cd-num', textContent: s.downloaded ? fmtBytes(s.size) : '未拉取' }),
 						el('td', { className: 'cd-num', textContent: s.updated_at || '从未更新' }),
-						el('td', null, [autoSw]),
+						el('td', null, [
+							el('div', { className: 'cd-sub-schedule' }, [autoSw, cronBtn])
+						]),
 						el('td', null, [
 							el('div', { className: 'cd-chip-row' }, [
 								el('button', {
@@ -1770,12 +1807,6 @@ return view.extend({
 			renderProfilesTables();
 		};
 
-		const subCronInput = el('input', {
-			type: 'text',
-			className: 'cd-input cd-input-compact',
-			value: uci.get('concord', 'config', 'sub_auto_update_cron') || '30 3 * * *',
-			placeholder: '30 3 * * *'
-		});
 		const newLocalName = el('input', { type: 'text', className: 'cd-input cd-input-compact', placeholder: '新建文件名，如 local.yaml' });
 
 		panels.profiles = el('div', { className: 'cd-panel' + (state.tab === 'profiles' ? ' is-active' : '') }, [
@@ -1784,27 +1815,7 @@ return view.extend({
 					el('div', { className: 'cd-card-head' }, [
 						el('div', null, [
 							el('h2', { className: 'cd-card-title', textContent: '订阅管理' }),
-							el('p', { className: 'cd-card-desc', textContent: '新增订阅默认关闭自动更新以兼容限时链接；可在下方按订阅独立开关定时更新。' })
-						]),
-						el('div', { className: 'cd-chip-row' }, [
-							subCronInput,
-							el('button', {
-								type: 'button',
-								className: 'cd-btn cd-btn-sand cd-btn-sm',
-								textContent: '保存定时计划',
-								onClick: async () => {
-									const expr = subCronInput.value.trim() || '30 3 * * *';
-									if (!/^[0-9*,/-]+(\s+[0-9*,/-]+){4}$/.test(expr)) {
-										showToast('Cron 格式无效，请输入标准 5 段表达式（例如：30 3 * * *）');
-										return;
-									}
-									uci.set('concord', 'config', 'sub_auto_update_cron', expr);
-									await uci.save();
-									await uci.apply();
-									await api.serviceAction('sync_cron');
-									showToast('订阅自动更新 Cron 已保存并同步：' + expr);
-								}
-							})
+							el('p', { className: 'cd-card-desc', textContent: '新增订阅默认关闭自动更新以兼容限时链接；每条订阅均可独立开关定时更新并自选更新时间。' })
 						])
 					]),
 					el('div', { className: 'cd-form-inline' }, [
@@ -1846,7 +1857,7 @@ return view.extend({
 									el('th', { textContent: '订阅名称' }),
 									el('th', { textContent: '大小' }),
 									el('th', { textContent: '上次更新' }),
-									el('th', { textContent: '自动更新' }),
+									el('th', { textContent: '定时更新计划' }),
 									el('th', { textContent: '操作' })
 								])
 							]),
@@ -2336,8 +2347,8 @@ return view.extend({
 			}
 
 			if (wasRunning !== running && state.tab === 'proxies') {
-				if (state.proxiesView === 'connections') loadConnections(false);
-				else loadProxies();
+				loadProxies();
+				loadConnections(false);
 			}
 		};
 
@@ -2350,7 +2361,7 @@ return view.extend({
 				const st = await api.status().catch(() => null);
 				if (st) {
 					applyStatusToDom(st);
-					if (state.tab === 'proxies' && state.proxiesView === 'connections' && st.running) {
+					if (state.tab === 'proxies' && st.running) {
 						loadConnections(true);
 					}
 				}
@@ -2377,7 +2388,10 @@ return view.extend({
 		applyStatusToDom(initialStatus);
 		renderProfilesTables();
 		loadIntoEditor('mixin', '', 'mixin.yaml');
-		if (state.tab === 'proxies') loadProxies();
+		if (state.tab === 'proxies') {
+			loadProxies();
+			loadConnections(false);
+		}
 		if (state.tab === 'logs') refreshLogs();
 
 		// Periodic in-place polling (paused when browser tab is hidden)

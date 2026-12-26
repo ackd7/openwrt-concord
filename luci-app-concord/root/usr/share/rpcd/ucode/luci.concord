@@ -315,6 +315,7 @@ const methods = {
 			const subs = [];
 			const uci = cursor();
 			uci.load('concord');
+			const defCron = uci.get('concord', 'config', 'sub_auto_update_cron') || '30 3 * * *';
 			uci.foreach('concord', 'subscription', (s) => {
 				const fp = `${SUBS_DIR}/${s['.name']}.yaml`;
 				const st = access(fp, 'r') ? stat(fp) : null;
@@ -324,6 +325,7 @@ const methods = {
 					url: s.url || '',
 					user_agent: s.user_agent || 'clash.meta',
 					auto_update: s.auto_update == '1',
+					update_cron: s.update_cron || defCron,
 					updated_at: s.updated_at || '',
 					downloaded: st != null,
 					size: st ? st.size : 0
@@ -402,7 +404,7 @@ const methods = {
 	},
 
 	save_subscription: {
-		args: { id: '', name: '', url: '', user_agent: 'clash.meta', auto_update: false },
+		args: { id: '', name: '', url: '', user_agent: 'clash.meta', auto_update: false, update_cron: '' },
 		call: function(req) {
 			const uci = cursor();
 			uci.load('concord');
@@ -416,11 +418,21 @@ const methods = {
 					return { ok: false, error: 'section is not a subscription' };
 				}
 			}
+			const rawCron = trim('' + (req.args?.update_cron ?? ''));
+			if (length(rawCron) > 0) {
+				if (index(rawCron, '\n') >= 0 || index(rawCron, '\r') >= 0
+					|| !match(rawCron, /^[0-9*,\/-]+[ \t]+[0-9*,\/-]+[ \t]+[0-9*,\/-]+[ \t]+[0-9*,\/-]+[ \t]+[0-9*,\/-]+$/)) {
+					return { ok: false, error: 'invalid cron expression' };
+				}
+			}
 			uci.set('concord', sid, 'subscription');
 			uci.set('concord', sid, 'name', req.args?.name || sid);
 			uci.set('concord', sid, 'url', req.args?.url || '');
 			uci.set('concord', sid, 'user_agent', req.args?.user_agent || 'clash.meta');
 			uci.set('concord', sid, 'auto_update', req.args?.auto_update ? '1' : '0');
+			if (length(rawCron) > 0) {
+				uci.set('concord', sid, 'update_cron', rawCron);
+			}
 			uci.commit('concord');
 			system(['/etc/init.d/concord', 'sync_cron']);
 			return { ok: true, id: sid };

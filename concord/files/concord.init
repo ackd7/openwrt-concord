@@ -7,6 +7,7 @@ USE_PROCD=1
 . "$IPKG_INSTROOT/etc/concord/scripts/include.sh"
 
 extra_command 'update_subscription' 'Update subscription by UCI section id'
+extra_command 'update_auto_sub' 'Update one auto-enabled subscription and reload if active'
 extra_command 'update_auto_subscriptions' 'Update all subscriptions with auto_update=1'
 extra_command 'sync_cron' 'Synchronize Concord cron entries'
 extra_command 'test_profile' 'Validate current runtime profile with concord -t'
@@ -120,6 +121,23 @@ update_subscription() {
 	return 1
 }
 
+update_auto_sub() {
+	local sec="$1"
+	[ -z "$sec" ] && return 1
+	concord_prepare_dirs
+	config_load concord
+	local auto_u active
+	config_get_bool auto_u "$sec" "auto_update" 0
+	config_get active "config" "profile" ""
+	[ "$auto_u" = 1 ] || return 0
+	if update_subscription "$sec"; then
+		if [ "$active" = "subscription:${sec}" ] && [ -f "$PID_FILE_PATH" ] && kill -0 "$(cat "$PID_FILE_PATH" 2>/dev/null)" 2>/dev/null; then
+			concord_log "Subscription" "Active subscription '${sec}' updated; reloading Concord..."
+			/etc/init.d/concord reload
+		fi
+	fi
+}
+
 update_auto_subscriptions() {
 	concord_prepare_dirs
 	config_load concord
@@ -154,16 +172,10 @@ sync_cron() {
 		sed -i '/#concord-cron/d' /etc/crontabs/root 2>/dev/null || true
 		cron_changed=1
 	fi
-	local sched_restart sched_cron sub_cron has_auto_sub=0
+	local sched_restart sched_cron default_sub_cron
 	config_get_bool sched_restart "config" "scheduled_restart" 0
 	config_get sched_cron "config" "scheduled_restart_cron" "0 4 * * *"
-	config_get sub_cron "config" "sub_auto_update_cron" "30 3 * * *"
-	_check_auto_sub() {
-		local au
-		config_get_bool au "$1" "auto_update" 0
-		[ "$au" = 1 ] && has_auto_sub=1
-	}
-	config_foreach _check_auto_sub subscription
+	config_get default_sub_cron "config" "sub_auto_update_cron" "30 3 * * *"
 	if [ "$sched_restart" = 1 ] && [ -n "$sched_cron" ]; then
 		if is_valid_cron_expr "$sched_cron"; then
 			[ -s /etc/crontabs/root ] && [ -n "$(tail -c 1 /etc/crontabs/root 2>/dev/null | tr -d '\n')" ] && echo '' >> /etc/crontabs/root
@@ -173,15 +185,23 @@ sync_cron() {
 			concord_log "Cron" "Ignoring invalid scheduled_restart_cron expression."
 		fi
 	fi
-	if [ "$has_auto_sub" = 1 ] && [ -n "$sub_cron" ]; then
-		if is_valid_cron_expr "$sub_cron"; then
+	_emit_sub_cron() {
+		local sec="$1"
+		local au sc
+		config_get_bool au "$sec" "auto_update" 0
+		[ "$au" = 1 ] || return 0
+		printf '%s\n' "$sec" | grep -Eq '^[A-Za-z0-9._-]+$' || return 0
+		config_get sc "$sec" "update_cron" "$default_sub_cron"
+		[ -n "$sc" ] || sc="$default_sub_cron"
+		if is_valid_cron_expr "$sc"; then
 			[ -s /etc/crontabs/root ] && [ -n "$(tail -c 1 /etc/crontabs/root 2>/dev/null | tr -d '\n')" ] && echo '' >> /etc/crontabs/root
-			echo "${sub_cron} /etc/init.d/concord update_auto_subscriptions #concord-cron" >> /etc/crontabs/root
+			echo "${sc} /etc/init.d/concord update_auto_sub ${sec} #concord-cron" >> /etc/crontabs/root
 			cron_changed=1
 		else
-			concord_log "Cron" "Ignoring invalid sub_auto_update_cron expression."
+			concord_log "Cron" "Ignoring invalid update_cron for subscription '${sec}'."
 		fi
-	fi
+	}
+	config_foreach _emit_sub_cron subscription
 	if [ "$cron_changed" = 1 ]; then
 		/etc/init.d/cron reload 2>/dev/null || true
 	fi

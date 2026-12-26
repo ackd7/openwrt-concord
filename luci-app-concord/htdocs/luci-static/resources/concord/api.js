@@ -56,7 +56,7 @@ const callDeleteProfile = rpc.declare({
 const callSaveSubscription = rpc.declare({
 	object: 'luci.concord',
 	method: 'save_subscription',
-	params: ['id', 'name', 'url', 'user_agent', 'auto_update']
+	params: ['id', 'name', 'url', 'user_agent', 'auto_update', 'update_cron']
 });
 
 const callDeleteSubscription = rpc.declare({
@@ -150,7 +150,8 @@ return baseclass.extend({
 		sub.name || '',
 		sub.url || '',
 		sub.user_agent || 'clash.meta',
-		!!sub.auto_update
+		!!sub.auto_update,
+		sub.update_cron || ''
 	),
 	deleteSubscription: (id) => callDeleteSubscription(id),
 	updateSubscription: (id) => callUpdateSubscription(id),
