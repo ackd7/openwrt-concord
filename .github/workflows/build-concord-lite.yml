@@ -1,0 +1,57 @@
+name: Build Concord ARM64 Router-Lite Binary
+
+on:
+  workflow_dispatch:
+    inputs:
+      concord_ref:
+        description: "concord-net/concord git tag or branch"
+        required: true
+        default: "main"
+
+permissions:
+  contents: write
+
+jobs:
+  build-aarch64-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install musl cross toolchain and UPX
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu musl-tools make cmake clang libclang-dev pkg-config upx-ucl
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Checkout concord-net/concord
+        uses: actions/checkout@v4
+        with:
+          repository: concord-net/concord
+          ref: ${{ inputs.concord_ref }}
+          path: concord-src
+
+      - name: Build aarch64-unknown-linux-musl (4 KiB page jemalloc)
+        working-directory: concord-src
+        env:
+          JEMALLOC_SYS_WITH_LG_PAGE: "12"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_musl: aarch64-linux-gnu-g++
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          rustup target add aarch64-unknown-linux-musl
+          cargo build --release --target aarch64-unknown-linux-musl -p concord-desktop --features jemalloc
+          mkdir -p ../dist
+          cp target/aarch64-unknown-linux-musl/release/concord ../dist/concord-aarch64-linux-musl-4k
+          upx --best --lzma -o ../dist/concord-aarch64-linux-musl-4k-upx ../dist/concord-aarch64-linux-musl-4k || true
+          ls -lh ../dist
+
+      - name: Upload router-lite binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: concord-aarch64-linux-musl-4k
+          path: dist/*

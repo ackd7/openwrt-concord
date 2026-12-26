@@ -1,0 +1,13 @@
+#!/bin/sh
+
+mkdir -p /etc/concord/profiles /etc/concord/subscriptions /etc/concord/nftables /etc/concord/run /var/log/concord /var/run/concord
+
+# Generate a random initial API secret if unset
+CUR_SECRET="$(uci -q get concord.core.api_secret || echo '')"
+if [ -z "$CUR_SECRET" ]; then
+	NEW_SECRET="$(head -c 16 /dev/urandom | md5sum | cut -c1-16 2>/dev/null || echo 'concord-secret')"
+	uci -q set "concord.core.api_secret=${NEW_SECRET}"
+	uci -q commit concord
+fi
+
+exit 0

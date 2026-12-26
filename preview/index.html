@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Concord Rust 代理核心的 OpenWrt ImmortalWrt 25.12 LuCI 控制台界面预览。" />
+  <title>Concord OpenWrt LuCI 控制台预览</title>
+  <link rel="stylesheet" href="../luci-app-concord/htdocs/luci-static/resources/concord/tokens.css" />
+  <link rel="stylesheet" href="../luci-app-concord/htdocs/luci-static/resources/concord/app.css" />
+</head>
+<body>
+  <main id="preview-mount"></main>
+  <script>
+    (function () {
+      const root = document.getElementById('preview-mount');
+      const state = {
+        theme: 'light',
+        tab: 'overview',
+        storage: 'tmpfs',
+        tcpMode: 'redirect',
+        udpMode: 'tproxy',
+        dnsMode: 'fake-ip',
+        running: false
+      };
+
+      const options = {
+        storage: [
+          { value: 'tmpfs', label: '内存运行 (tmpfs)', desc: '存放于 /tmp/concord/concord，零占用 33MB 闪存' },
+          { value: 'persistent', label: '闪存持久化 (/usr/bin)', desc: '存放于 /usr/bin/concord，适合大闪存或裁剪版核心' }
+        ],
+        tcp: [
+          { value: 'redirect', label: 'Redirect (推荐)', desc: '内核 NAT 重定向 TCP，MT7981 负载最低' },
+          { value: 'tproxy', label: 'TProxy', desc: '完整透明代理 TCP' },
+          { value: 'tun', label: 'TUN 虚拟网卡', desc: 'Concord Rust 原生用户态协议栈' }
+        ],
+        udp: [
+          { value: 'tproxy', label: 'TProxy (推荐)', desc: '完整透明代理 UDP' },
+          { value: 'tun', label: 'TUN 虚拟网卡', desc: '通过虚拟网卡转发 UDP' },
+          { value: 'off', label: '关闭 UDP 劫持', desc: '不劫持 UDP 流量' }
+        ]
+      };
+
+      root.innerHTML = `
+        <div class="concord-app" data-theme="light" id="app-shell">
+          <header class="cd-topbar">
+            <div class="cd-brand">
+              <div class="cd-brand-mark" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/></svg>
+              </div>
+              <div>
+                <h1 class="cd-brand-title">Concord</h1>
+                <p class="cd-brand-sub">Rust 高性能代理核心控制台 (ImmortalWrt 25.12)</p>
+              </div>
+            </div>
+            <div class="cd-topbar-actions">
+              <button type="button" class="cd-btn cd-btn-icon" id="theme-toggle" aria-label="切换明暗主题">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+              </button>
+            </div>
+          </header>
+
+          <nav class="cd-nav-dock" role="tablist" aria-label="Concord 功能导航">
+            <button type="button" role="tab" class="cd-nav-tab" data-tab="overview" aria-selected="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+              <span>总览</span>
+            </button>
+            <button type="button" role="tab" class="cd-nav-tab" data-tab="proxies" aria-selected="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5L11 15.5"/><path d="M15.5 7.5L13 15.5"/></svg>
+              <span>代理节点</span>
+            </button>
+            <button type="button" role="tab" class="cd-nav-tab" data-tab="routing" aria-selected="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span>透明路由</span>
+            </button>
+            <button type="button" role="tab" class="cd-nav-tab" data-tab="logs" aria-selected="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              <span>日志诊断</span>
+            </button>
+          </nav>
+
+          <div class="cd-panel is-active" data-panel="overview">
+            <section class="cd-hero-slab" aria-label="核心运行状态">
+              <div class="cd-hero-top">
+                <div class="cd-hero-state-wrap">
+                  <p class="cd-hero-figure" id="hero-state">离线预览</p>
+                  <p class="cd-hero-meta" id="hero-meta">当前为本地静态预览页，部署至 ImmortalWrt 25.12 路由器后通过 ubus 实时读取数据</p>
+                </div>
+                <span class="cd-hero-pill" id="hero-pill">内存模式就绪</span>
+              </div>
+              <div class="cd-hero-divider"></div>
+              <div class="cd-hero-actions">
+                <button type="button" class="cd-btn cd-btn-surface" id="toggle-run">模拟启动</button>
+                <button type="button" class="cd-btn cd-btn-surface">热重载 (SIGHUP)</button>
+                <button type="button" class="cd-btn cd-btn-surface">校验配置 (-t)</button>
+              </div>
+            </section>
+
+            <section class="cd-grid-4" aria-label="核心状态槽位">
+              <div class="cd-card">
+                <p class="cd-stat-label">核心常驻内存</p>
+                <p class="cd-stat-value" id="stat-rss">--</p>
+                <p class="cd-stat-sub">等待连接路由器 ubus</p>
+              </div>
+              <div class="cd-card">
+                <p class="cd-stat-label">Concord 核心</p>
+                <p class="cd-stat-value">musl + jemalloc</p>
+                <p class="cd-stat-sub">/tmp/concord/concord</p>
+              </div>
+              <div class="cd-card">
+                <p class="cd-stat-label">目标架构</p>
+                <p class="cd-stat-value">aarch64</p>
+                <p class="cd-stat-sub">ImmortalWrt 25.12 (fw4)</p>
+              </div>
+              <div class="cd-card">
+                <p class="cd-stat-label">流量接管方式</p>
+                <p class="cd-stat-value">Redirect + TProxy</p>
+                <p class="cd-stat-sub">Tailscale 自动放行</p>
+              </div>
+            </section>
+          </div>
+
+          <div class="cd-panel" data-panel="proxies">
+            <section class="cd-card">
+              <div class="cd-state-box">
+                <h2 class="cd-state-title">未连接路由器运行态</h2>
+                <p class="cd-state-desc">安装 luci-app-concord 后，此视图会通过 ubus luci.concord api 代理访问 Concord Clash REST API，展示所有策略组与测速结果。</p>
+                <button type="button" class="cd-btn cd-btn-primary" data-jump="overview">返回总览</button>
+              </div>
+            </section>
+          </div>
+
+          <div class="cd-panel" data-panel="routing">
+            <section class="cd-card">
+              <div class="cd-card-head">
+                <h2 class="cd-card-title">透明代理与存储选择器</h2>
+              </div>
+              <div class="cd-list">
+                <div class="cd-row">
+                  <div class="cd-row-info">
+                    <span class="cd-row-label">核心存储位置</span>
+                    <span class="cd-row-hint">零原生下拉框，点击唤起毛玻璃 Picker Sheet</span>
+                  </div>
+                  <button type="button" class="cd-picker-trigger" data-picker="storage">
+                    <span id="lbl-storage">内存运行 (tmpfs)</span>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                </div>
+                <div class="cd-row">
+                  <div class="cd-row-info">
+                    <span class="cd-row-label">TCP 代理方式</span>
+                    <span class="cd-row-hint">MT7981 推荐 Redirect 降低 CPU 占用</span>
+                  </div>
+                  <button type="button" class="cd-picker-trigger" data-picker="tcp">
+                    <span id="lbl-tcp">Redirect (推荐)</span>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                </div>
+                <div class="cd-row">
+                  <div class="cd-row-info">
+                    <span class="cd-row-label">UDP 代理方式</span>
+                    <span class="cd-row-hint">支持 TProxy 或 TUN 虚拟网卡</span>
+                  </div>
+                  <button type="button" class="cd-picker-trigger" data-picker="udp">
+                    <span id="lbl-udp">TProxy (推荐)</span>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                </div>
+                <div class="cd-row">
+                  <div class="cd-row-info">
+                    <span class="cd-row-label">自动放行 Tailscale</span>
+                    <span class="cd-row-hint">默认绕过 100.64.0.0/10 与 UDP 41641、3478</span>
+                  </div>
+                  <button type="button" role="switch" class="cd-switch" aria-checked="true" aria-label="自动放行 Tailscale"></button>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <div class="cd-panel" data-panel="logs">
+            <section class="cd-card">
+              <div class="cd-card-head">
+                <h2 class="cd-card-title">日志与诊断</h2>
+              </div>
+              <pre class="cd-log-box">部署至 ImmortalWrt 路由器后，这里实时展示 /var/log/concord/app.log 与 core.log。</pre>
+            </section>
+          </div>
+
+          <div class="cd-sheet-backdrop" id="sheet-backdrop" aria-hidden="true">
+            <div class="cd-sheet" role="dialog" aria-modal="true">
+              <div class="cd-sheet-head">
+                <h3 class="cd-sheet-title" id="sheet-title">选择配置项</h3>
+                <button type="button" class="cd-btn cd-btn-icon" id="sheet-close" aria-label="关闭">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+              </div>
+              <div class="cd-sheet-options" id="sheet-options"></div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const shell = document.getElementById('app-shell');
+      const backdrop = document.getElementById('sheet-backdrop');
+      const sheetOpts = document.getElementById('sheet-options');
+      const sheetTitle = document.getElementById('sheet-title');
+
+      function switchTab(id) {
+        state.tab = id;
+        shell.querySelectorAll('.cd-nav-tab').forEach((b) => b.setAttribute('aria-selected', b.dataset.tab === id ? 'true' : 'false'));
+        shell.querySelectorAll('.cd-panel').forEach((p) => p.classList.toggle('is-active', p.dataset.panel === id));
+      }
+
+      shell.querySelectorAll('.cd-nav-tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+      shell.querySelectorAll('[data-jump]').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.jump)));
+      shell.querySelectorAll('.cd-switch').forEach((s) => s.addEventListener('click', () => {
+        s.setAttribute('aria-checked', s.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+      }));
+
+      document.getElementById('theme-toggle').addEventListener('click', () => {
+        state.theme = state.theme === 'dark' ? 'light' : 'dark';
+        shell.setAttribute('data-theme', state.theme);
+      });
+
+      document.getElementById('toggle-run').addEventListener('click', (ev) => {
+        state.running = !state.running;
+        document.getElementById('hero-state').textContent = state.running ? '运行中 (预览)' : '离线预览';
+        document.getElementById('hero-pill').textContent = state.running ? '透明代理生效中' : '内存模式就绪';
+        ev.currentTarget.textContent = state.running ? '模拟停止' : '模拟启动';
+      });
+
+      const closeSheet = () => {
+        backdrop.classList.remove('is-open');
+        backdrop.setAttribute('aria-hidden', 'true');
+      };
+      document.getElementById('sheet-close').addEventListener('click', closeSheet);
+      backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) closeSheet(); });
+
+      shell.querySelectorAll('[data-picker]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const key = btn.dataset.picker;
+          sheetTitle.textContent = key === 'storage' ? '核心存储位置' : (key === 'tcp' ? 'TCP 代理方式' : 'UDP 代理方式');
+          sheetOpts.innerHTML = '';
+          const cur = key === 'storage' ? state.storage : (key === 'tcp' ? state.tcpMode : state.udpMode);
+          for (const opt of options[key]) {
+            const o = document.createElement('button');
+            o.type = 'button';
+            o.className = 'cd-sheet-opt' + (opt.value === cur ? ' is-selected' : '');
+            o.innerHTML = `<span><span class="cd-sheet-opt-label">${opt.label}</span><span class="cd-sheet-opt-desc">${opt.desc}</span></span>`;
+            o.addEventListener('click', () => {
+              if (key === 'storage') { state.storage = opt.value; document.getElementById('lbl-storage').textContent = opt.label; }
+              if (key === 'tcp') { state.tcpMode = opt.value; document.getElementById('lbl-tcp').textContent = opt.label; }
+              if (key === 'udp') { state.udpMode = opt.value; document.getElementById('lbl-udp').textContent = opt.label; }
+              closeSheet();
+            });
+            sheetOpts.appendChild(o);
+          }
+          backdrop.classList.add('is-open');
+          backdrop.setAttribute('aria-hidden', 'false');
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

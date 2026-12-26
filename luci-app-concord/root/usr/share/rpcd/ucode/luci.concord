@@ -1,0 +1,374 @@
+#!/usr/bin/ucode
+// LuCI rpcd ucode backend for luci-app-concord
+
+'use strict';
+
+import { access, lsdir, readfile, writefile, unlink, popen, stat } from 'fs';
+import { cursor } from 'uci';
+import { shellquote, get_process_rss_kb, read_tail } from '/etc/concord/ucode/include.uc';
+
+const PROFILES_DIR = '/etc/concord/profiles';
+const SUBS_DIR = '/etc/concord/subscriptions';
+const RUN_PROFILE = '/tmp/concord/home/config.yaml';
+const PID_FILE = '/var/run/concord/concord.pid';
+const HIJACK_FLAG = '/var/run/concord/hijacked.flag';
+const APP_LOG = '/var/log/concord/app.log';
+const CORE_LOG = '/var/log/concord/core.log';
+const DEBUG_LOG = '/var/log/concord/debug.log';
+
+function safe_name(name) {
+	if (!name || type(name) != 'string') return null;
+	if (index(name, '/') >= 0 || index(name, '..') >= 0) return null;
+	if (!match(name, /^[A-Za-z0-9._-]+$/)) return null;
+	return name;
+}
+
+function get_running_pid() {
+	if (!access(PID_FILE, 'r')) return 0;
+	const raw = trim(readfile(PID_FILE) || '');
+	if (!match(raw, /^\d+$/)) return 0;
+	const pid = int(raw);
+	if (pid <= 0 || !access(`/proc/${pid}/cmdline`, 'r')) return 0;
+	return pid;
+}
+
+function get_core_status() {
+	const p = popen('/etc/concord/scripts/core_manager.sh status 2>/dev/null');
+	if (!p) return { installed: 0 };
+	const out = trim(p.read('all') || '');
+	p.close();
+	try {
+		return json(out);
+	} catch (e) {
+		return { installed: 0, error: out };
+	}
+}
+
+function get_app_version() {
+	let p = null;
+	if (system('command -v apk >/dev/null 2>&1') == 0) {
+		p = popen("apk list -I luci-app-concord 2>/dev/null | awk 'NR==1{print $1}'");
+	} else if (system('command -v opkg >/dev/null 2>&1') == 0) {
+		p = popen("opkg list-installed luci-app-concord 2>/dev/null | awk 'NR==1{print $3}'");
+	}
+	if (!p) return '1.0.0';
+	const out = trim(p.read('all') || '');
+	p.close();
+	return length(out) > 0 ? out : '1.0.0';
+}
+
+function check_passwall_conflict() {
+	return system("nft list tables 2>/dev/null | grep -q 'table inet passwall'") == 0;
+}
+
+function clash_api(method, path, query, body) {
+	const uci = cursor();
+	uci.load('concord');
+	const listen = uci.get('concord', 'core', 'api_listen') || '127.0.0.1:9090';
+	const secret = uci.get('concord', 'core', 'api_secret') || '';
+
+	// Normalize 0.0.0.0:port -> 127.0.0.1:port for local curl
+	const hostport = replace(listen, /^0\.0\.0\.0:/, '127.0.0.1:');
+	let url = `http://${hostport}${path || '/'}`;
+	if (query && length(query) > 0) {
+		url += (index(url, '?') >= 0 ? '&' : '?') + query;
+	}
+
+	let cmd = `curl -sS --connect-timeout 3 --max-time 15 -X ${shellquote(method || 'GET')}`;
+	if (length(secret) > 0) {
+		cmd += ` -H ${shellquote('Authorization: Bearer ' + secret)}`;
+	}
+	if (body != null && length('' + body) > 0) {
+		cmd += ` -H 'Content-Type: application/json' --data ${shellquote(body)}`;
+	}
+	cmd += ` -w '\n%{http_code}' ${shellquote(url)} 2>&1`;
+
+	const p = popen(cmd);
+	if (!p) return { ok: false, status: 0, error: 'popen failed' };
+	const raw = p.read('all') || '';
+	p.close();
+
+	const nl = rindex(raw, '\n');
+	if (nl < 0) return { ok: false, status: 0, raw: raw };
+	const respBody = substr(raw, 0, nl);
+	const code = int(trim(substr(raw, nl + 1))) || 0;
+	let parsed = null;
+	try {
+		parsed = length(trim(respBody)) > 0 ? json(respBody) : {};
+	} catch (e) {
+		parsed = null;
+	}
+	return {
+		ok: code >= 200 && code < 300,
+		status: code,
+		data: parsed,
+		raw: parsed == null ? respBody : null
+	};
+}
+
+const methods = {
+	status: {
+		call: function() {
+			const pid = get_running_pid();
+			const running = pid > 0;
+			const rss_kb = running ? get_process_rss_kb(pid) : 0;
+			const hijacked = running && access(HIJACK_FLAG, 'r');
+			const core = get_core_status();
+			const passwall_active = check_passwall_conflict();
+
+			let uptime_s = 0;
+			if (running) {
+				const st = stat(`/proc/${pid}`);
+				if (st && st.mtime) {
+					uptime_s = max(0, time() - st.mtime);
+				}
+			}
+
+			const uci = cursor();
+			uci.load('concord');
+			return {
+				running: running,
+				pid: pid,
+				rss_kb: rss_kb,
+				uptime_s: uptime_s,
+				hijacked: hijacked,
+				passwall_active: passwall_active,
+				app_version: get_app_version(),
+				core: core,
+				enabled: uci.get('concord', 'config', 'enabled') == '1',
+				core_only: uci.get('concord', 'config', 'core_only') == '1',
+				profile: uci.get('concord', 'config', 'profile') || '',
+				core_storage: uci.get('concord', 'config', 'core_storage') || 'tmpfs',
+				tcp_mode: uci.get('concord', 'proxy', 'tcp_mode') || 'redirect',
+				udp_mode: uci.get('concord', 'proxy', 'udp_mode') || 'tproxy',
+				mode: uci.get('concord', 'core', 'mode') || 'rule'
+			};
+		}
+	},
+
+	service_action: {
+		args: { action: 'restart' },
+		call: function(req) {
+			const act = req.args?.action;
+			if (index(['start', 'stop', 'restart', 'reload'], act) < 0) {
+				return { ok: false, error: 'invalid action' };
+			}
+			const rc = system(['/etc/init.d/concord', act]);
+			return { ok: rc == 0, exit_code: rc };
+		}
+	},
+
+	download_core: {
+		args: { url: '' },
+		call: function(req) {
+			const customUrl = req.args?.url || '';
+			let cmd = '/etc/concord/scripts/core_manager.sh download';
+			if (length(customUrl) > 0) cmd += ' ' + shellquote(customUrl);
+			cmd += ' 2>&1';
+			const p = popen(cmd);
+			if (!p) return { ok: false, error: 'failed to spawn downloader' };
+			const out = trim(p.read('all') || '');
+			const rc = p.close();
+			return { ok: rc == 0, output: out, core: get_core_status() };
+		}
+	},
+
+	test_profile: {
+		call: function() {
+			const p = popen('/etc/init.d/concord test_profile 2>&1');
+			if (!p) return { ok: false, error: 'failed to run concord -t' };
+			const out = trim(p.read('all') || '');
+			const rc = p.close();
+			let parsed = null;
+			try { parsed = json(out); } catch (e) {}
+			return { ok: rc == 0, result: parsed, raw: parsed == null ? out : null };
+		}
+	},
+
+	list_profiles: {
+		call: function() {
+			const files = [];
+			const entries = lsdir(PROFILES_DIR) || [];
+			for (let f in entries) {
+				if (f == '.' || f == '..') continue;
+				if (!match(f, /\.(ya?ml)$/i)) continue;
+				const st = stat(`${PROFILES_DIR}/${f}`);
+				push(files, {
+					name: f,
+					size: st ? st.size : 0,
+					mtime: st ? st.mtime : 0
+				});
+			}
+
+			const subs = [];
+			const uci = cursor();
+			uci.load('concord');
+			uci.foreach('concord', 'subscription', (s) => {
+				const fp = `${SUBS_DIR}/${s['.name']}.yaml`;
+				const st = access(fp, 'r') ? stat(fp) : null;
+				push(subs, {
+					id: s['.name'],
+					name: s.name || s['.name'],
+					url: s.url || '',
+					user_agent: s.user_agent || 'clash.meta',
+					auto_update: s.auto_update == '1',
+					updated_at: s.updated_at || '',
+					downloaded: st != null,
+					size: st ? st.size : 0
+				});
+			});
+
+			return {
+				active: uci.get('concord', 'config', 'profile') || '',
+				files: files,
+				subscriptions: subs
+			};
+		}
+	},
+
+	read_file: {
+		args: { kind: 'profile', name: '' },
+		call: function(req) {
+			const kind = req.args?.kind;
+			let path = '';
+			if (kind == 'mixin') {
+				path = '/etc/concord/mixin.yaml';
+			} else if (kind == 'runtime') {
+				path = RUN_PROFILE;
+			} else if (kind == 'profile') {
+				const n = safe_name(req.args?.name);
+				if (!n) return { ok: false, error: 'invalid filename' };
+				path = `${PROFILES_DIR}/${n}`;
+			} else if (kind == 'subscription') {
+				const n = safe_name(req.args?.name);
+				if (!n) return { ok: false, error: 'invalid id' };
+				path = `${SUBS_DIR}/${n}.yaml`;
+			} else {
+				return { ok: false, error: 'invalid kind' };
+			}
+			if (!access(path, 'r')) return { ok: false, error: 'file not found' };
+			return { ok: true, content: readfile(path) || '' };
+		}
+	},
+
+	write_file: {
+		args: { kind: 'profile', name: '', content: '' },
+		call: function(req) {
+			const kind = req.args?.kind;
+			const content = req.args?.content ?? '';
+			let path = '';
+			if (kind == 'mixin') {
+				path = '/etc/concord/mixin.yaml';
+			} else if (kind == 'profile') {
+				const n = safe_name(req.args?.name);
+				if (!n || !match(n, /\.(ya?ml)$/i)) return { ok: false, error: 'filename must end with .yaml or .yml' };
+				path = `${PROFILES_DIR}/${n}`;
+			} else {
+				return { ok: false, error: 'unsupported write target' };
+			}
+			const ok = writefile(path, content) != null;
+			return { ok: ok };
+		}
+	},
+
+	delete_profile: {
+		args: { name: '' },
+		call: function(req) {
+			const n = safe_name(req.args?.name);
+			if (!n) return { ok: false, error: 'invalid filename' };
+			const ok = unlink(`${PROFILES_DIR}/${n}`);
+			return { ok: !!ok };
+		}
+	},
+
+	save_subscription: {
+		args: { id: '', name: '', url: '', user_agent: 'clash.meta', auto_update: false },
+		call: function(req) {
+			const uci = cursor();
+			uci.load('concord');
+			let sid = safe_name(req.args?.id);
+			if (!sid) {
+				sid = 'sub_' + substr(sprintf('%x', time()), 0, 8);
+			}
+			uci.set('concord', sid, 'subscription');
+			uci.set('concord', sid, 'name', req.args?.name || sid);
+			uci.set('concord', sid, 'url', req.args?.url || '');
+			uci.set('concord', sid, 'user_agent', req.args?.user_agent || 'clash.meta');
+			uci.set('concord', sid, 'auto_update', req.args?.auto_update ? '1' : '0');
+			uci.commit('concord');
+			return { ok: true, id: sid };
+		}
+	},
+
+	delete_subscription: {
+		args: { id: '' },
+		call: function(req) {
+			const sid = safe_name(req.args?.id);
+			if (!sid) return { ok: false, error: 'invalid id' };
+			const uci = cursor();
+			uci.load('concord');
+			uci.delete('concord', sid);
+			uci.commit('concord');
+			unlink(`${SUBS_DIR}/${sid}.yaml`);
+			return { ok: true };
+		}
+	},
+
+	update_subscription: {
+		args: { id: '' },
+		call: function(req) {
+			const sid = safe_name(req.args?.id);
+			if (!sid) return { ok: false, error: 'invalid id' };
+			const rc = system(['/etc/init.d/concord', 'update_subscription', sid]);
+			return { ok: rc == 0 };
+		}
+	},
+
+	update_geodata: {
+		args: { target: 'all' },
+		call: function(req) {
+			const t = req.args?.target || 'all';
+			if (index(['china_ip', 'geodata', 'all'], t) < 0) return { ok: false, error: 'invalid target' };
+			const rc = system(['/etc/concord/scripts/update_geodata.sh', t]);
+			return { ok: rc == 0 };
+		}
+	},
+
+	api: {
+		args: { method: 'GET', path: '/', query: '', body: '' },
+		call: function(req) {
+			return clash_api(req.args?.method, req.args?.path, req.args?.query, req.args?.body);
+		}
+	},
+
+	logs: {
+		args: { lines: 200 },
+		call: function(req) {
+			const n = min(1000, max(20, int(req.args?.lines) || 200));
+			return {
+				app: read_tail(APP_LOG, n),
+				core: read_tail(CORE_LOG, n)
+			};
+		}
+	},
+
+	clear_logs: {
+		call: function() {
+			const rc = system(['/etc/init.d/concord', 'clear_logs']);
+			return { ok: rc == 0 };
+		}
+	},
+
+	debug_report: {
+		call: function() {
+			const p = popen('/etc/concord/scripts/debug.sh 2>&1');
+			if (!p) return { ok: false, report: '' };
+			const report = p.read('all') || '';
+			p.close();
+			writefile(DEBUG_LOG, report);
+			return { ok: true, report: report };
+		}
+	}
+};
+
+return { 'luci.concord': methods };

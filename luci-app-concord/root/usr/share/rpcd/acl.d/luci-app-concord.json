@@ -1,0 +1,29 @@
+{
+	"luci-app-concord": {
+		"description": "Grant access to Concord proxy service and Clash REST API bridge",
+		"read": {
+			"uci": [ "concord" ],
+			"ubus": {
+				"luci.concord": [ "*" ],
+				"rc": [ "init" ]
+			},
+			"file": {
+				"/etc/concord/profiles/*": [ "read" ],
+				"/etc/concord/subscriptions/*": [ "read" ],
+				"/etc/concord/mixin.yaml": [ "read" ],
+				"/var/log/concord/*.log": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "concord" ],
+			"ubus": {
+				"luci.concord": [ "*" ]
+			},
+			"file": {
+				"/etc/concord/profiles/*": [ "write" ],
+				"/etc/concord/subscriptions/*": [ "write" ],
+				"/etc/concord/mixin.yaml": [ "write" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,158 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: caramel-mochi (by request) · states: 8 · contrast: pass · v2.0.0 */
+/* critique: warm cream canvas, borderless peach-glow surfaces, caramel hero slab, zero native selects, full keyboard focus and reduced-motion discipline */
+
+:root {
+  color-scheme: light;
+
+  /* Caramel Mochi brand & surface tokens */
+  --cd-canvas: #FFF8EF;
+  --cd-surface: #FFFFFF;
+  --cd-surface-soft: #FCF3E8;
+  --cd-drawer: #C9844F;
+  --cd-drawer-deep: #B67040;
+  --cd-cocoa: #8A6450;
+  --cd-cocoa-hover: #7A5643;
+  --cd-cocoa-deep: #6F4E3D;
+  --cd-well: #EEEEF6;
+  --cd-sand: #F3E7D8;
+  --cd-sand-hover: #EAD8C3;
+  --cd-hairline: #EADFD2;
+  --cd-ink: #171311;
+  --cd-text: #3A322D;
+  --cd-secondary: #756860;
+  --cd-tertiary: #A5988E;
+  --cd-on-accent: #FFFFFF;
+  --cd-on-drawer-muted: rgba(255, 255, 255, 0.86);
+  --cd-drawer-divider: rgba(255, 255, 255, 0.28);
+
+  /* Semantic state tokens (high-contrast warm palette, no neon red/green chrome) */
+  --cd-warn-bg: #FCEEE3;
+  --cd-warn-fg: #8C4A22;
+  --cd-danger-bg: #FAE6E2;
+  --cd-danger-fg: #8E2C1B;
+  --cd-danger-btn: #932E1C;
+  --cd-danger-btn-hover: #7B2516;
+  --cd-ok-bg: #EFE7DC;
+  --cd-ok-fg: #5B3E2E;
+
+  /* Focus ring */
+  --cd-focus-ring: #6F4E3D;
+  --cd-focus-on-drawer: #171311;
+  --cd-focus-halo: rgba(138, 100, 80, 0.28);
+
+  /* Warm elevation (no grey shadows, no hard card borders) */
+  --cd-card-glow: 0 5px 14px rgba(232, 183, 154, 0.34);
+  --cd-cta-shadow: 0 8px 14px rgba(111, 78, 61, 0.24);
+  --cd-sheet-glow: 0 -8px 26px rgba(138, 100, 80, 0.20);
+  --cd-soft-glow: 0 4px 12px rgba(232, 183, 154, 0.22);
+
+  /* Liquid / frosted glass */
+  --cd-glass-bg: rgba(255, 248, 239, 0.78);
+  --cd-glass-pill: rgba(255, 255, 255, 0.86);
+  --cd-glass-sheet: rgba(255, 248, 239, 0.92);
+  --cd-glass-border: rgba(255, 255, 255, 0.72);
+  --cd-glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), inset 0 -1px 0 rgba(201, 132, 79, 0.12), 0 10px 28px rgba(138, 100, 80, 0.16);
+  --cd-backdrop: rgba(58, 50, 45, 0.38);
+
+  /* Skeleton shimmer */
+  --cd-skel-base: #F3E7D8;
+  --cd-skel-hi: #FFF8EF;
+
+  /* Code / terminal surface */
+  --cd-code-bg: #241D19;
+  --cd-code-fg: #F5EAE0;
+
+  /* Motion */
+  --cd-spring: cubic-bezier(0.32, 1.16, 0.44, 1);
+  --cd-spring-snappy: cubic-bezier(0.28, 1.24, 0.42, 1);
+  --dur-micro: 150ms;
+  --dur-short: 240ms;
+  --dur-medium: 360ms;
+
+  /* Typography */
+  --cd-font: "SF Pro Rounded", "Hiragino Maru Gothic ProN", "PingFang SC", ui-rounded, system-ui, -apple-system, sans-serif;
+  --cd-font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* Fixed app-screen type scale (ratio ~1.15) */
+  --cd-text-display: 30px;
+  --cd-text-figure: 42px;
+  --cd-text-stat: 24px;
+  --cd-text-heading: 18px;
+  --cd-text-card: 16px;
+  --cd-text-body: 15px;
+  --cd-text-sm: 14px;
+  --cd-text-meta: 13px;
+
+  /* G2 continuous radii */
+  --cd-radius-thumb: 16px;
+  --cd-radius-card: 22px;
+  --cd-radius-stat: 24px;
+  --cd-radius-drawer: 28px;
+  --cd-radius-well: 14px;
+  --cd-radius-button: 16px;
+  --cd-radius-dock: 28px;
+  --cd-radius-pill: 9999px;
+
+  /* Spacing & measure */
+  --cd-max-width: 1120px;
+  --cd-gap-sm: 10px;
+  --cd-gap: 16px;
+  --cd-gap-lg: 22px;
+  --cd-card-pad: 20px;
+}
+
+[data-theme="dark"],
+.concord-app[data-theme="dark"] {
+  color-scheme: dark;
+
+  --cd-canvas: #1C1613;
+  --cd-surface: #2A211C;
+  --cd-surface-soft: #322721;
+  --cd-drawer: #B67040;
+  --cd-drawer-deep: #99592F;
+  --cd-cocoa: #A9806A;
+  --cd-cocoa-hover: #B88E78;
+  --cd-cocoa-deep: #E7CDBD;
+  --cd-well: #2C2B36;
+  --cd-sand: #3A2E26;
+  --cd-sand-hover: #47382E;
+  --cd-hairline: #40332B;
+  --cd-ink: #FBF3EA;
+  --cd-text: #E6D9CE;
+  --cd-secondary: #B4A59A;
+  --cd-tertiary: #7D6F66;
+  --cd-on-accent: #1C1613;
+  --cd-on-drawer-muted: rgba(255, 248, 239, 0.88);
+  --cd-drawer-divider: rgba(255, 248, 239, 0.22);
+
+  --cd-warn-bg: #3D281A;
+  --cd-warn-fg: #F4B48E;
+  --cd-danger-bg: #3D211D;
+  --cd-danger-fg: #F3A99B;
+  --cd-danger-btn: #E07D6B;
+  --cd-danger-btn-hover: #EB9180;
+  --cd-ok-bg: #3A2E26;
+  --cd-ok-fg: #E7CDBD;
+
+  --cd-focus-ring: #E7CDBD;
+  --cd-focus-on-drawer: #1C1613;
+  --cd-focus-halo: rgba(231, 205, 189, 0.28);
+
+  --cd-card-glow: 0 6px 18px rgba(0, 0, 0, 0.36);
+  --cd-cta-shadow: 0 8px 16px rgba(0, 0, 0, 0.38);
+  --cd-sheet-glow: 0 -8px 28px rgba(0, 0, 0, 0.48);
+  --cd-soft-glow: 0 4px 14px rgba(0, 0, 0, 0.28);
+
+  --cd-glass-bg: rgba(42, 33, 28, 0.78);
+  --cd-glass-pill: rgba(64, 51, 43, 0.86);
+  --cd-glass-sheet: rgba(42, 33, 28, 0.94);
+  --cd-glass-border: rgba(255, 235, 215, 0.16);
+  --cd-glass-shadow: inset 0 1px 0 rgba(255, 235, 215, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.24), 0 10px 28px rgba(0, 0, 0, 0.36);
+  --cd-backdrop: rgba(12, 9, 7, 0.62);
+
+  --cd-skel-base: #3A2E26;
+  --cd-skel-hi: #4A3B31;
+
+  --cd-code-bg: #15100E;
+  --cd-code-fg: #F1E5DA;
+}

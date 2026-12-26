@@ -1,0 +1,67 @@
+name: Build OpenWrt Packages (apk & ipk)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_name: immortalwrt-25.12-filogic-apk
+            sdk_url: https://downloads.immortalwrt.org/snapshots/targets/mediatek/filogic/immortalwrt-sdk-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            pkg_ext: apk
+          - target_name: openwrt-24.10-filogic-ipk
+            sdk_url: https://downloads.openwrt.org/releases/24.10.0/targets/mediatek/filogic/openwrt-sdk-24.10.0-mediatek-filogic_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+            pkg_ext: ipk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd curl file gawk gettext git python3
+
+      - name: Download OpenWrt / ImmortalWrt SDK
+        run: |
+          mkdir -p sdk
+          curl -fsSL -o sdk.tar.zst "${{ matrix.sdk_url }}"
+          tar --zstd -xf sdk.tar.zst -C sdk --strip-components=1
+
+      - name: Prepare feeds and link packages
+        working-directory: sdk
+        run: |
+          ./scripts/feeds update base luci
+          ./scripts/feeds install luci-base
+          ln -s "$GITHUB_WORKSPACE/concord" package/concord
+          ln -s "$GITHUB_WORKSPACE/luci-app-concord" package/luci-app-concord
+
+      - name: Compile concord and luci-app-concord
+        working-directory: sdk
+        run: |
+          make defconfig
+          make package/concord/compile V=s
+          make package/luci-app-concord/compile V=s
+
+      - name: Collect built packages
+        run: |
+          mkdir -p out
+          find sdk/bin -type f \( -name "*concord*.${{ matrix.pkg_ext }}" \) -exec cp -v {} out/ \;
+          ls -la out
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target_name }}
+          path: out/*

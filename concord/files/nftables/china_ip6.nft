@@ -1,0 +1,8 @@
+# Placeholder China IPv6 set; populate via /etc/concord/scripts/update_geodata.sh china_ip
+table inet concord {
+  set china_ip6 {
+    type ipv6_addr
+    flags interval
+    auto-merge
+  }
+}

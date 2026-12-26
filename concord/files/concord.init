@@ -1,0 +1,404 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+. "$IPKG_INSTROOT/etc/concord/scripts/include.sh"
+
+extra_command 'update_subscription' 'Update subscription by UCI section id'
+extra_command 'test_profile' 'Validate current runtime profile with concord -t'
+extra_command 'clear_logs' 'Clear application and core logs'
+extra_command 'download_core' 'Download or update Concord binary'
+
+boot_func() {
+	concord_prepare_dirs
+	config_load concord
+	local enabled start_delay
+	config_get_bool enabled "config" "enabled" 0
+	config_get start_delay "config" "start_delay" 0
+	if [ "$enabled" = 1 ] && [ "$start_delay" -gt 0 ] 2>/dev/null; then
+		concord_log "App" "Boot start delayed by ${start_delay}s."
+		sleep "$start_delay"
+	fi
+	start
+}
+
+boot() {
+	boot_func </dev/null >/dev/null 2>&1 &
+}
+
+update_subscription() {
+	local section="$1"
+	[ -z "$section" ] && return 1
+	concord_prepare_dirs
+	config_load concord
+	local url ua mirror dst tmp
+	config_get url "$section" "url" ""
+	config_get ua "$section" "user_agent" "clash.meta"
+	config_get mirror "config" "core_mirror" ""
+	if [ -z "$url" ]; then
+		concord_log "Subscription" "Section '${section}' has empty URL."
+		return 1
+	fi
+	dst="$SUBSCRIPTIONS_DIR/${section}.yaml"
+	tmp="${dst}.tmp"
+	concord_log "Subscription" "Updating '${section}'..."
+	if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 \
+		-A "$ua" -o "$tmp" "$url"; then
+		if [ -s "$tmp" ]; then
+			mv -f "$tmp" "$dst"
+			uci -q set "concord.${section}.updated_at=$(date '+%Y-%m-%d %H:%M:%S')"
+			uci -q commit concord
+			concord_log "Subscription" "Updated '${section}' ($(wc -c < "$dst") bytes)."
+			return 0
+		fi
+	fi
+	rm -f "$tmp"
+	concord_log "Subscription" "Failed to update '${section}'."
+	return 1
+}
+
+download_core() {
+	concord_prepare_dirs
+	"$CORE_MANAGER_SH" download "$1"
+}
+
+clear_logs() {
+	mkdir -p "$LOG_DIR"
+	: > "$APP_LOG_PATH"
+	: > "$CORE_LOG_PATH"
+	concord_log "Log" "Logs cleared."
+}
+
+test_profile() {
+	local bin
+	bin="$(concord_resolve_binary)"
+	if [ ! -x "$bin" ]; then
+		echo '{"error":"Concord binary not installed"}'
+		return 1
+	fi
+	if [ ! -f "$RUN_PROFILE_PATH" ]; then
+		echo '{"error":"Runtime config.yaml not generated yet"}'
+		return 1
+	fi
+	LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" \
+		"$bin" -d "$RUN_HOME_DIR" -t -c "$RUN_PROFILE_PATH"
+}
+
+prepare_runtime_profile() {
+	local profile="$1"
+	local ptype="${profile%%:*}"
+	local pid="${profile#*:}"
+	local src=""
+
+	if [ "$ptype" = "file" ] && [ -n "$pid" ]; then
+		src="$PROFILES_DIR/$pid"
+		if [ ! -f "$src" ]; then
+			concord_log "Profile" "Local profile not found: $pid"
+			return 1
+		fi
+	elif [ "$ptype" = "subscription" ] && [ -n "$pid" ]; then
+		src="$SUBSCRIPTIONS_DIR/${pid}.yaml"
+		if [ ! -f "$src" ]; then
+			update_subscription "$pid" || return 1
+		fi
+	else
+		concord_log "Profile" "No profile or subscription selected."
+		return 1
+	fi
+
+	concord_log "Profile" "Synthesizing runtime config from ${profile}..."
+	if ! ucode -S "$MIXIN_UC" "$src" "$RUN_PROFILE_PATH"; then
+		concord_log "Profile" "Mixin synthesis failed."
+		return 1
+	fi
+	return 0
+}
+
+start_service() {
+	concord_prepare_dirs
+	concord_trim_logs
+	config_load concord
+
+	local enabled core_only profile test_prof fast_reload auto_dl
+	config_get_bool enabled "config" "enabled" 0
+	config_get_bool core_only "config" "core_only" 0
+	config_get profile "config" "profile" ""
+	config_get_bool test_prof "config" "test_profile" 1
+	config_get_bool fast_reload "config" "fast_reload" 1
+	config_get_bool auto_dl "config" "core_auto_download" 1
+
+	if [ "$enabled" != 1 ]; then
+		concord_log "App" "Service disabled in UCI."
+		return 0
+	fi
+
+	local bin
+	bin="$(concord_resolve_binary)"
+	if [ ! -x "$bin" ]; then
+		if [ "$auto_dl" = 1 ]; then
+			concord_log "Core" "Binary missing at ${bin}; auto-downloading..."
+			if ! "$CORE_MANAGER_SH" download; then
+				concord_log "Core" "Auto-download failed; aborting start."
+				return 1
+			fi
+		else
+			concord_log "Core" "Binary not found at ${bin} and auto-download is off."
+			return 1
+		fi
+	fi
+
+	if ! prepare_runtime_profile "$profile"; then
+		return 1
+	fi
+
+	if [ "$test_prof" = 1 ]; then
+		concord_log "Profile" "Validating profile with concord -t..."
+		local check_out
+		if ! check_out="$(LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" "$bin" -d "$RUN_HOME_DIR" -t -c "$RUN_PROFILE_PATH" 2>&1)"; then
+			concord_log "Profile" "Validation failed: ${check_out}"
+			printf '%s\n' "$check_out" >> "$CORE_LOG_PATH"
+			return 1
+		fi
+		concord_log "Profile" "Validation passed."
+	fi
+
+	local jemalloc_low_rss
+	config_get_bool jemalloc_low_rss "core" "jemalloc_low_rss" 1
+
+	concord_log "Core" "Starting Concord (${bin})..."
+	procd_open_instance concord
+	procd_set_param command /bin/sh -c "exec \"$bin\" run -d \"$RUN_HOME_DIR\" -c \"$RUN_PROFILE_PATH\" >> \"$CORE_LOG_PATH\" 2>&1"
+	procd_set_param file "$RUN_PROFILE_PATH"
+	if [ "$fast_reload" = 1 ]; then
+		procd_set_param reload_signal HUP
+	fi
+	procd_set_param pidfile "$PID_FILE_PATH"
+	procd_set_param respawn 3600 5 5
+	procd_set_param limits nofile="65535 65535"
+	procd_append_param env LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib"
+	if [ "$jemalloc_low_rss" = 1 ]; then
+		procd_append_param env _RJEM_MALLOC_CONF="narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false"
+	fi
+	procd_close_instance
+
+	# Manage scheduled restart cron cleanly
+	if [ -f /etc/crontabs/root ] && grep -q "#concord-cron" /etc/crontabs/root; then
+		sed -i '/#concord-cron/d' /etc/crontabs/root 2>/dev/null || true
+	fi
+	local sched_restart sched_cron
+	config_get_bool sched_restart "config" "scheduled_restart" 0
+	config_get sched_cron "config" "scheduled_restart_cron" "0 4 * * *"
+	if [ "$sched_restart" = 1 ] && [ -n "$sched_cron" ]; then
+		echo "${sched_cron} /etc/init.d/concord restart #concord-cron" >> /etc/crontabs/root
+	fi
+
+	touch "$STARTED_FLAG_PATH"
+}
+
+service_started() {
+	[ -f "$STARTED_FLAG_PATH" ] || return 0
+	config_load concord
+
+	local core_only proxy_enabled
+	config_get_bool core_only "config" "core_only" 0
+	config_get_bool proxy_enabled "proxy" "enabled" 1
+
+	if [ "$core_only" = 1 ] || [ "$proxy_enabled" != 1 ]; then
+		concord_log "Proxy" "Running in Core-Only mode (nftables hijack skipped)."
+		return 0
+	fi
+
+	if nft list tables 2>/dev/null | grep -q 'table inet passwall'; then
+		concord_log "Proxy" "Notice: table inet passwall is also present; disable PassWall or switch Concord to Core-Only mode to avoid hijack conflicts."
+	fi
+
+	local tcp_mode udp_mode ipv4_proxy ipv6_proxy dns_mode tun_device fake_ip6_range
+	config_get tcp_mode "proxy" "tcp_mode" "redirect"
+	config_get udp_mode "proxy" "udp_mode" "tproxy"
+	config_get_bool ipv4_proxy "proxy" "ipv4_proxy" 1
+	config_get_bool ipv6_proxy "proxy" "ipv6_proxy" 1
+	config_get dns_mode "core" "dns_mode" "fake-ip"
+	config_get tun_device "core" "tun_device" "concord0"
+	config_get fake_ip6_range "mixin" "fake_ip6_range" "fc00::/18"
+
+	local tproxy_fw_mark tproxy_fw_mask tun_fw_mark tun_fw_mask
+	local tproxy_rule_pref tun_rule_pref tproxy_route_table tun_route_table dummy_device
+	config_get tproxy_fw_mark "routing" "tproxy_fw_mark" "0x160"
+	config_get tproxy_fw_mask "routing" "tproxy_fw_mask" "0xFFF"
+	config_get tun_fw_mark "routing" "tun_fw_mark" "0x161"
+	config_get tun_fw_mask "routing" "tun_fw_mask" "0xFFF"
+	config_get tproxy_rule_pref "routing" "tproxy_rule_pref" "1020"
+	config_get tun_rule_pref "routing" "tun_rule_pref" "1021"
+	config_get tproxy_route_table "routing" "tproxy_route_table" "160"
+	config_get tun_route_table "routing" "tun_route_table" "161"
+	config_get dummy_device "routing" "dummy_device" "concord-dummy"
+
+	local use_tproxy=0 use_tun=0
+	[ "$tcp_mode" = "tproxy" ] || [ "$udp_mode" = "tproxy" ] && use_tproxy=1
+	[ "$tcp_mode" = "tun" ] || [ "$udp_mode" = "tun" ] && use_tun=1
+
+	# Wait for TUN interface if TUN mode is active
+	if [ "$use_tun" = 1 ]; then
+		local wait_s=20
+		concord_log "Proxy" "Waiting for TUN device ${tun_device}..."
+		while [ "$wait_s" -gt 0 ]; do
+			if ip link show dev "$tun_device" 2>/dev/null | grep -q 'UP'; then
+				break
+			fi
+			sleep 1
+			wait_s=$((wait_s - 1))
+		done
+		if [ "$wait_s" -le 0 ]; then
+			concord_log "Proxy" "Timeout waiting for TUN device ${tun_device}."
+			return 1
+		fi
+	fi
+
+	# Disable bridge-nf-call when br_netfilter is loaded and TProxy is used
+	if [ "$use_tproxy" = 1 ] && lsmod 2>/dev/null | grep -q br_netfilter; then
+		if [ "$ipv4_proxy" = 1 ] && [ "$(sysctl -e -n net.bridge.bridge-nf-call-iptables 2>/dev/null)" = "1" ]; then
+			touch "$BRIDGE_NF4_FLAG"
+			sysctl -q -w net.bridge.bridge-nf-call-iptables=0
+		fi
+		if [ "$ipv6_proxy" = 1 ] && [ "$(sysctl -e -n net.bridge.bridge-nf-call-ip6tables 2>/dev/null)" = "1" ]; then
+			touch "$BRIDGE_NF6_FLAG"
+			sysctl -q -w net.bridge.bridge-nf-call-ip6tables=0
+		fi
+	fi
+
+	# Configure policy routing
+	if [ "$use_tproxy" = 1 ]; then
+		if [ "$ipv4_proxy" = 1 ]; then
+			ip -4 route replace local default dev lo table "$tproxy_route_table"
+			ip -4 rule del pref "$tproxy_rule_pref" 2>/dev/null || true
+			ip -4 rule add pref "$tproxy_rule_pref" fwmark "${tproxy_fw_mark}/${tproxy_fw_mask}" table "$tproxy_route_table"
+		fi
+		if [ "$ipv6_proxy" = 1 ]; then
+			ip -6 route replace local default dev lo table "$tproxy_route_table"
+			ip -6 rule del pref "$tproxy_rule_pref" 2>/dev/null || true
+			ip -6 rule add pref "$tproxy_rule_pref" fwmark "${tproxy_fw_mark}/${tproxy_fw_mask}" table "$tproxy_route_table"
+		fi
+	fi
+
+	if [ "$use_tun" = 1 ]; then
+		if [ "$ipv4_proxy" = 1 ]; then
+			ip -4 route replace default dev "$tun_device" table "$tun_route_table"
+			ip -4 rule del pref "$tun_rule_pref" 2>/dev/null || true
+			ip -4 rule add pref "$tun_rule_pref" fwmark "${tun_fw_mark}/${tun_fw_mask}" table "$tun_route_table"
+		fi
+		if [ "$ipv6_proxy" = 1 ]; then
+			ip -6 route replace default dev "$tun_device" table "$tun_route_table"
+			ip -6 rule del pref "$tun_rule_pref" 2>/dev/null || true
+			ip -6 rule add pref "$tun_rule_pref" fwmark "${tun_fw_mark}/${tun_fw_mask}" table "$tun_route_table"
+		fi
+		"$FIREWALL_INCLUDE_SH"
+	fi
+
+	if [ "$dns_mode" = "fake-ip" ] && [ "$ipv6_proxy" = 1 ] && [ -n "$fake_ip6_range" ]; then
+		ip link show dev "$dummy_device" >/dev/null 2>&1 || ip link add "$dummy_device" type dummy
+		ip link set dev "$dummy_device" up
+		ip -6 route replace "$fake_ip6_range" dev "$dummy_device" 2>/dev/null || true
+	fi
+
+	# Load nftables hijack table atomically
+	nft delete table inet concord 2>/dev/null || true
+	if utpl -S "$HIJACK_UT" | nft -f -; then
+		touch "$HIJACKED_FLAG_PATH"
+		concord_log "Proxy" "nftables hijack active (TCP:${tcp_mode}, UDP:${udp_mode})."
+	else
+		concord_log "Proxy" "Failed to apply nftables rules from hijack.ut."
+		return 1
+	fi
+}
+
+cleanup() {
+	config_load concord
+	local tproxy_route_table tun_route_table dummy_device clear_stop
+	config_get tproxy_route_table "routing" "tproxy_route_table" "160"
+	config_get tun_route_table "routing" "tun_route_table" "161"
+	config_get dummy_device "routing" "dummy_device" "concord-dummy"
+	config_get_bool clear_stop "log" "clear_at_stop" 0
+
+	nft delete table inet concord 2>/dev/null || true
+
+	# Remove fw4 handles tagged with comment "concord"
+	for chain in input forward; do
+		nft -a list chain inet fw4 "$chain" 2>/dev/null | \
+			awk '/comment "concord"/ {print $NF}' | \
+			while read -r handle; do
+				[ -n "$handle" ] && nft delete rule inet fw4 "$chain" handle "$handle" 2>/dev/null || true
+			done
+	done
+
+	ip -4 rule del table "$tproxy_route_table" 2>/dev/null || true
+	ip -4 rule del table "$tun_route_table" 2>/dev/null || true
+	ip -6 rule del table "$tproxy_route_table" 2>/dev/null || true
+	ip -6 rule del table "$tun_route_table" 2>/dev/null || true
+	ip -4 route flush table "$tproxy_route_table" 2>/dev/null || true
+	ip -4 route flush table "$tun_route_table" 2>/dev/null || true
+	ip -6 route flush table "$tproxy_route_table" 2>/dev/null || true
+	ip -6 route flush table "$tun_route_table" 2>/dev/null || true
+
+	ip link del "$dummy_device" 2>/dev/null || true
+
+	if [ -f "$BRIDGE_NF4_FLAG" ]; then
+		sysctl -q -w net.bridge.bridge-nf-call-iptables=1 2>/dev/null || true
+		rm -f "$BRIDGE_NF4_FLAG"
+	fi
+	if [ -f "$BRIDGE_NF6_FLAG" ]; then
+		sysctl -q -w net.bridge.bridge-nf-call-ip6tables=1 2>/dev/null || true
+		rm -f "$BRIDGE_NF6_FLAG"
+	fi
+
+	rm -f "$STARTED_FLAG_PATH" "$HIJACKED_FLAG_PATH"
+
+	if [ "$clear_stop" = 1 ]; then
+		: > "$APP_LOG_PATH"
+		: > "$CORE_LOG_PATH"
+	fi
+}
+
+service_stopped() {
+	cleanup
+	concord_log "App" "Service stopped."
+}
+
+reload_service() {
+	config_load concord
+	local enabled fast_reload profile test_prof
+	config_get_bool enabled "config" "enabled" 0
+	config_get_bool fast_reload "config" "fast_reload" 1
+	config_get profile "config" "profile" ""
+	config_get_bool test_prof "config" "test_profile" 1
+
+	if [ "$enabled" != 1 ]; then
+		stop
+		return 0
+	fi
+
+	if [ "$fast_reload" = 1 ] && [ -f "$PID_FILE_PATH" ] && kill -0 "$(cat "$PID_FILE_PATH" 2>/dev/null)" 2>/dev/null; then
+		if prepare_runtime_profile "$profile"; then
+			local bin
+			bin="$(concord_resolve_binary)"
+			if [ "$test_prof" != 1 ] || LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" "$bin" -d "$RUN_HOME_DIR" -t -c "$RUN_PROFILE_PATH" >/dev/null 2>&1; then
+				kill -HUP "$(cat "$PID_FILE_PATH")" 2>/dev/null || true
+				# Refresh nftables rules in case routing options changed
+				if [ -f "$HIJACKED_FLAG_PATH" ]; then
+					nft delete table inet concord 2>/dev/null || true
+					utpl -S "$HIJACK_UT" | nft -f - 2>/dev/null || true
+				fi
+				concord_log "App" "Fast reloaded via SIGHUP."
+				return 0
+			fi
+		fi
+	fi
+
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "concord"
+}
