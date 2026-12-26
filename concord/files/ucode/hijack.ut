@@ -35,6 +35,10 @@
 	const bypass_china_ip6 = uci_bool(uci.get('concord', 'proxy', 'bypass_china_ip6'), false);
 	const bypass_tailscale = uci_bool(uci.get('concord', 'proxy', 'bypass_tailscale'), true);
 
+	const lan_acl_mode = uci.get('concord', 'proxy', 'lan_acl_mode') || 'all';
+	const lan_acl_ips = filter(uci_array(uci.get('concord', 'proxy', 'lan_acl_ips')), (x) => match(x, /^\d+\.\d+\.\d+\.\d+(\/\d+)?$/));
+	const lan_acl_macs = filter(uci_array(uci.get('concord', 'proxy', 'lan_acl_macs')), (x) => match(x, /^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$/));
+
 	const bypass_udp_raw = trim(uci.get('concord', 'proxy', 'bypass_udp_ports') || '');
 	const bypass_udp_ports = length(bypass_udp_raw) > 0 ? filter(split(bypass_udp_raw, /[\s,]+/), (x) => match(x, /^\d+$/)) : [];
 	if (bypass_tailscale) {
@@ -69,6 +73,7 @@
 
 	const has_cn4 = bypass_china_ip && access('/etc/concord/nftables/china_ip.nft', 'r');
 	const has_cn6 = bypass_china_ip6 && access('/etc/concord/nftables/china_ip6.nft', 'r');
+	const has_acl = (lan_acl_mode == 'bypass' || lan_acl_mode == 'only') && (length(lan_acl_ips) > 0 || length(lan_acl_macs) > 0);
 -%}
 
 table inet concord {
@@ -121,6 +126,22 @@ table inet concord {
 		auto-merge
 	}
 
+	{% if (length(lan_acl_ips) > 0): %}
+	set lan_acl_ips {
+		type ipv4_addr
+		flags interval
+		auto-merge
+		elements = { {{ join(', ', lan_acl_ips) }} }
+	}
+	{% endif %}
+
+	{% if (length(lan_acl_macs) > 0): %}
+	set lan_acl_macs {
+		type ether_addr
+		elements = { {{ join(', ', lan_acl_macs) }} }
+	}
+	{% endif %}
+
 	{% if (length(bypass_udp_ports) > 0): %}
 	set bypass_udp_ports {
 		type inet_service
@@ -132,6 +153,22 @@ table inet concord {
 	chain dstnat_lan {
 		type nat hook prerouting priority dstnat + 1; policy accept;
 		iifname != @lan_devices return
+		{% if (has_acl && lan_acl_mode == 'bypass'): %}
+		{% if (length(lan_acl_ips) > 0): %}
+		ip saddr @lan_acl_ips return
+		{% endif %}
+		{% if (length(lan_acl_macs) > 0): %}
+		ether saddr @lan_acl_macs return
+		{% endif %}
+		{% elif (has_acl && lan_acl_mode == 'only'): %}
+		{% if (length(lan_acl_ips) > 0 && length(lan_acl_macs) > 0): %}
+		ip saddr != @lan_acl_ips ether saddr != @lan_acl_macs return
+		{% elif (length(lan_acl_ips) > 0): %}
+		ip saddr != @lan_acl_ips return
+		{% elif (length(lan_acl_macs) > 0): %}
+		ether saddr != @lan_acl_macs return
+		{% endif %}
+		{% endif %}
 		{% if (length(dns_nfproto) > 0): %}
 		meta nfproto @dns_nfproto meta l4proto { tcp, udp } th dport 53 counter redirect to :{{ dns_port }}
 		{% endif %}
@@ -161,6 +198,22 @@ table inet concord {
 		iifname "{{ tun_device }}" meta l4proto { icmp, icmpv6, tcp, udp } counter accept
 		{% endif %}
 		iifname != @lan_devices return
+		{% if (has_acl && lan_acl_mode == 'bypass'): %}
+		{% if (length(lan_acl_ips) > 0): %}
+		ip saddr @lan_acl_ips return
+		{% endif %}
+		{% if (length(lan_acl_macs) > 0): %}
+		ether saddr @lan_acl_macs return
+		{% endif %}
+		{% elif (has_acl && lan_acl_mode == 'only'): %}
+		{% if (length(lan_acl_ips) > 0 && length(lan_acl_macs) > 0): %}
+		ip saddr != @lan_acl_ips ether saddr != @lan_acl_macs return
+		{% elif (length(lan_acl_ips) > 0): %}
+		ip saddr != @lan_acl_ips return
+		{% elif (length(lan_acl_macs) > 0): %}
+		ether saddr != @lan_acl_macs return
+		{% endif %}
+		{% endif %}
 		meta nfproto != @proxy_nfproto return
 		fib daddr type { local, broadcast, anycast, multicast } return
 		ct direction reply return

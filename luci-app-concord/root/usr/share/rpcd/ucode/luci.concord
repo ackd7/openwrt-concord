@@ -334,6 +334,45 @@ const methods = {
 		}
 	},
 
+	profile_groups: {
+		call: function() {
+			const uci = cursor();
+			uci.load('concord');
+			const profile = uci.get('concord', 'config', 'profile') || '';
+			let path = '';
+			if (index(profile, 'file:') == 0) {
+				const n = safe_name(substr(profile, 5));
+				if (n) path = `${PROFILES_DIR}/${n}`;
+			} else if (index(profile, 'subscription:') == 0) {
+				const n = safe_name(substr(profile, 13));
+				if (n) path = `${SUBS_DIR}/${n}.yaml`;
+			}
+			const groups = [];
+			if (length(path) > 0 && access(path, 'r')) {
+				const raw = readfile(path) || '';
+				let inGroups = false;
+				for (let line in split(replace(raw, /\r\n/g, '\n'), '\n')) {
+					if (match(line, /^proxy-groups\s*:/)) {
+						inGroups = true;
+						continue;
+					}
+					if (inGroups) {
+						if (match(line, /^[A-Za-z0-9_-]+\s*:/)) {
+							inGroups = false;
+							continue;
+						}
+						const gm = match(line, /^\s*-\s*name\s*:\s*(.+)$/) || match(line, /^\s+name\s*:\s*(.+)$/);
+						if (gm) {
+							let gname = replace(trim(gm[1]), /^['"]|['"]$/g, '');
+							if (length(gname) > 0 && index(groups, gname) < 0) push(groups, gname);
+						}
+					}
+				}
+			}
+			return { groups: groups };
+		}
+	},
+
 	api: {
 		args: { method: 'GET', path: '/', query: '', body: '' },
 		call: function(req) {

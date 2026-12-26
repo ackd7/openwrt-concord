@@ -599,6 +599,27 @@ body {
   resize: vertical;
 }
 
+.cd-textarea-sm {
+  min-height: 112px;
+}
+
+.cd-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cd-field-label {
+  font-size: var(--cd-text-sm);
+  font-weight: 600;
+  color: var(--cd-ink);
+}
+
+.cd-field-hint {
+  font-size: var(--cd-text-meta);
+  color: var(--cd-secondary);
+}
+
 /* Segmented chips */
 .cd-chip-row {
   display: flex;

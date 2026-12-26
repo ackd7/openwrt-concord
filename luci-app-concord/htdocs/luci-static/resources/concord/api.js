@@ -71,6 +71,11 @@ const callUpdateGeodata = rpc.declare({
 	params: ['target']
 });
 
+const callProfileGroups = rpc.declare({
+	object: 'luci.concord',
+	method: 'profile_groups'
+});
+
 const callClashApi = rpc.declare({
 	object: 'luci.concord',
 	method: 'api',
@@ -112,6 +117,7 @@ return baseclass.extend({
 	deleteSubscription: (id) => callDeleteSubscription(id),
 	updateSubscription: (id) => callUpdateSubscription(id),
 	updateGeodata: (target) => callUpdateGeodata(target || 'all'),
+	profileGroups: () => callProfileGroups(),
 	clashApi: (method, path, query, body) => callClashApi(method || 'GET', path || '/', query || '', body || ''),
 	logs: (lines) => callLogs(lines || 200),
 	clearLogs: () => callClearLogs(),

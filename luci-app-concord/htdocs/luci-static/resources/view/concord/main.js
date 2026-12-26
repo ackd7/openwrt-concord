@@ -8,6 +8,7 @@ const ICONS = {
 	brand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/></svg>',
 	overview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>',
 	proxies: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5L11 15.5"/><path d="M15.5 7.5L13 15.5"/></svg>',
+	shunt: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>',
 	profiles: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>',
 	routing: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
 	logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
@@ -21,6 +22,7 @@ const ICONS = {
 const TABS = [
 	{ id: 'overview', label: '总览', icon: ICONS.overview },
 	{ id: 'proxies', label: '代理节点', icon: ICONS.proxies },
+	{ id: 'shunt', label: '分流规则', icon: ICONS.shunt },
 	{ id: 'profiles', label: '配置订阅', icon: ICONS.profiles },
 	{ id: 'routing', label: '透明路由', icon: ICONS.routing },
 	{ id: 'logs', label: '日志诊断', icon: ICONS.logs }
@@ -61,6 +63,25 @@ const PICKER_OPTIONS = {
 		{ value: 'warning', label: '警告 (warning)', desc: '推荐用于路由器日常运行' },
 		{ value: 'info', label: '信息 (info)', desc: '记录连接与规则命中详情' },
 		{ value: 'debug', label: '调试 (debug)', desc: '排障使用，日志量较大' }
+	],
+	shunt_apply_mode: [
+		{ value: 'prepend', label: '优先插入订阅前 (推荐)', desc: '将下方场景与自定义规则插入到原订阅 rules 最前面，未命中则回落订阅原规则' },
+		{ value: 'override', label: '完全接管分流规则', desc: '忽略订阅自带 rules，完全由下方场景分流、白名单、自定义规则和默认兜底决定' }
+	],
+	lan_acl_mode: [
+		{ value: 'all', label: '局域网全部设备走代理', desc: '默认对所有 LAN 客户端生效' },
+		{ value: 'bypass', label: '排除以下设备（直连绕过）', desc: '列表中的 IP 或 MAC 跳过透明代理与 DNS 劫持' },
+		{ value: 'only', label: '仅以下设备走代理', desc: '只有列表中的 IP 或 MAC 流量会被接管，其余设备全部直连' }
+	],
+	rule_type: [
+		{ value: 'DOMAIN-SUFFIX', label: '域名后缀 (DOMAIN-SUFFIX)', desc: '匹配域名及其全部子域名，如 openai.com' },
+		{ value: 'DOMAIN-KEYWORD', label: '域名关键词 (DOMAIN-KEYWORD)', desc: '域名包含指定关键词即命中，如 google' },
+		{ value: 'DOMAIN', label: '精确域名 (DOMAIN)', desc: '仅匹配完全一致的主机名' },
+		{ value: 'GEOSITE', label: '规则集合 (GEOSITE)', desc: '使用 GeoSite 分类，如 youtube / cn / openai' },
+		{ value: 'IP-CIDR', label: 'IPv4 网段 (IP-CIDR)', desc: '如 1.1.1.1/32 或 192.168.10.0/24' },
+		{ value: 'IP-CIDR6', label: 'IPv6 网段 (IP-CIDR6)', desc: '如 240e::/16' },
+		{ value: 'GEOIP', label: '国家 IP 库 (GEOIP)', desc: '如 CN / US / JP / telegram' },
+		{ value: 'DST-PORT', label: '目标端口 (DST-PORT)', desc: '按目标端口分流，如 22 或 443' }
 	]
 };
 
@@ -147,19 +168,22 @@ return view.extend({
 		return Promise.all([
 			uci.load('concord'),
 			api.status().catch(() => null),
-			api.listProfiles().catch(() => ({ active: '', files: [], subscriptions: [] }))
+			api.listProfiles().catch(() => ({ active: '', files: [], subscriptions: [] })),
+			api.profileGroups().catch(() => ({ groups: [] }))
 		]);
 	},
 
 	render: function(data) {
 		const initialStatus = data[1] || {};
 		const initialProfiles = data[2] || { active: '', files: [], subscriptions: [] };
+		const initialGroups = (data[3] && Array.isArray(data[3].groups)) ? data[3].groups : [];
 
 		const state = {
 			tab: this.getInitialTab(),
 			theme: localStorage.getItem('concord_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
 			status: initialStatus,
 			profiles: initialProfiles,
+			profileGroups: initialGroups,
 			proxies: null,
 			proxiesLoading: false,
 			proxiesError: '',
@@ -279,6 +303,7 @@ return view.extend({
 				panels[t.id].classList.toggle('is-active', active);
 			}
 			if (tabId === 'proxies') loadProxies();
+			if (tabId === 'shunt') refreshProfileGroups();
 			if (tabId === 'profiles') refreshProfiles();
 			if (tabId === 'logs') refreshLogs();
 		};
@@ -671,6 +696,478 @@ return view.extend({
 				]),
 				refs.groupTabs,
 				refs.proxyBody
+			])
+		]);
+
+		// ==================== PANEL 2.5: SHUNT & RULES ====================
+		const toArray = (v) => Array.isArray(v) ? v.filter((x) => x != null && String(x).trim() !== '') : (v ? [String(v)] : []);
+		const linesToArray = (txt) => String(txt || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+
+		const shuntDraft = {
+			enabled: uci.get('concord', 'shunt', 'enabled') !== '0',
+			apply_mode: uci.get('concord', 'shunt', 'apply_mode') || 'prepend',
+			route_ads: uci.get('concord', 'shunt', 'route_ads') || 'REJECT',
+			route_aigc: uci.get('concord', 'shunt', 'route_aigc') || 'FOLLOW',
+			route_streaming: uci.get('concord', 'shunt', 'route_streaming') || 'FOLLOW',
+			route_google: uci.get('concord', 'shunt', 'route_google') || 'FOLLOW',
+			route_telegram: uci.get('concord', 'shunt', 'route_telegram') || 'FOLLOW',
+			route_cn: uci.get('concord', 'shunt', 'route_cn') || 'DIRECT',
+			route_default: uci.get('concord', 'shunt', 'route_default') || 'FOLLOW',
+			direct_domains: toArray(uci.get('concord', 'shunt', 'direct_domains')),
+			direct_ips: toArray(uci.get('concord', 'shunt', 'direct_ips')),
+			proxy_domains: toArray(uci.get('concord', 'shunt', 'proxy_domains')),
+			custom_rules: toArray(uci.get('concord', 'shunt', 'custom_rule')),
+			dns_cn_policy: uci.get('concord', 'mixin', 'dns_cn_policy') !== '0',
+			dns_default: toArray(uci.get('concord', 'mixin', 'dns_default')),
+			dns_nameserver: toArray(uci.get('concord', 'mixin', 'dns_nameserver')),
+			dns_fallback: toArray(uci.get('concord', 'mixin', 'dns_fallback')),
+			fake_ip_filter: toArray(uci.get('concord', 'mixin', 'fake_ip_filter')),
+			lan_acl_mode: uci.get('concord', 'proxy', 'lan_acl_mode') || 'all',
+			lan_acl_ips: toArray(uci.get('concord', 'proxy', 'lan_acl_ips')),
+			lan_acl_macs: toArray(uci.get('concord', 'proxy', 'lan_acl_macs'))
+		};
+
+		const buildTargetOptions = (includeFollow) => {
+			const opts = [];
+			if (includeFollow) {
+				opts.push({ value: 'FOLLOW', label: '跟随原订阅规则 (不覆盖)', desc: '保持当前配置文件/订阅中的原始路由规则' });
+			}
+			opts.push({ value: 'DIRECT', label: 'DIRECT (直接连接)', desc: '绕过代理直接从 WAN 出站' });
+			opts.push({ value: 'REJECT', label: 'REJECT (拦截拒绝)', desc: '直接阻断该分类连接（适合广告拦截）' });
+			for (const g of state.profileGroups) {
+				opts.push({ value: g, label: '策略组：' + g, desc: '路由至当前配置中的策略组 ' + g });
+			}
+			return opts;
+		};
+
+		const targetDisplay = (val) => {
+			if (!val || val === 'FOLLOW') return '跟随原订阅';
+			if (val === 'DIRECT') return 'DIRECT (直连)';
+			if (val === 'REJECT') return 'REJECT (拦截)';
+			return '策略组：' + val;
+		};
+
+		const refreshProfileGroups = async () => {
+			const r = await api.profileGroups().catch(() => null);
+			if (r && Array.isArray(r.groups)) {
+				state.profileGroups = r.groups;
+			}
+		};
+
+		const makeTargetPickerRow = (label, hint, key) => {
+			const valSpan = el('span', { textContent: targetDisplay(shuntDraft[key]) });
+			const trigger = el('button', {
+				type: 'button',
+				className: 'cd-picker-trigger',
+				onClick: async () => {
+					await refreshProfileGroups();
+					openPicker(label, buildTargetOptions(true), shuntDraft[key], (v) => {
+						shuntDraft[key] = v;
+						valSpan.textContent = targetDisplay(v);
+					});
+				}
+			}, [valSpan, el('span', { innerHTML: ICONS.chevron })]);
+
+			return el('div', { className: 'cd-row' }, [
+				el('div', { className: 'cd-row-info' }, [
+					el('span', { className: 'cd-row-label', textContent: label }),
+					el('span', { className: 'cd-row-hint', textContent: hint })
+				]),
+				trigger
+			]);
+		};
+
+		const shuntEnableSw = el('button', {
+			type: 'button',
+			role: 'switch',
+			className: 'cd-switch',
+			'aria-label': '启用可视化分流规则引擎',
+			'aria-checked': shuntDraft.enabled ? 'true' : 'false',
+			onClick: () => {
+				shuntDraft.enabled = !shuntDraft.enabled;
+				shuntEnableSw.setAttribute('aria-checked', shuntDraft.enabled ? 'true' : 'false');
+			}
+		});
+
+		const applyModeVal = el('span', { textContent: optionLabel('shunt_apply_mode', shuntDraft.apply_mode) });
+		const applyModeBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => openPicker('分流规则生效模式', PICKER_OPTIONS.shunt_apply_mode, shuntDraft.apply_mode, (v, lbl) => {
+				shuntDraft.apply_mode = v;
+				applyModeVal.textContent = lbl;
+			})
+		}, [applyModeVal, el('span', { innerHTML: ICONS.chevron })]);
+
+		// Whitelist textareas
+		const taDirectDomains = el('textarea', {
+			className: 'cd-textarea cd-textarea-sm',
+			spellcheck: 'false',
+			placeholder: '每行一个域名后缀，例如：\nackd7.top\nts.net\ntailscale.com',
+			value: shuntDraft.direct_domains.join('\n')
+		});
+		const taDirectIps = el('textarea', {
+			className: 'cd-textarea cd-textarea-sm',
+			spellcheck: 'false',
+			placeholder: '每行一个 IP 或 CIDR（支持 IPv4/IPv6），例如：\n100.64.0.0/10\n2001:df1:7880:8::374',
+			value: shuntDraft.direct_ips.join('\n')
+		});
+		const taProxyDomains = el('textarea', {
+			className: 'cd-textarea cd-textarea-sm',
+			spellcheck: 'false',
+			placeholder: '每行一个强制走代理的域名后缀，例如：\nopenai.com\ngithub.com',
+			value: shuntDraft.proxy_domains.join('\n')
+		});
+
+		// Custom rule builder
+		let newRuleType = 'DOMAIN-SUFFIX';
+		let newRuleTarget = state.profileGroups[0] || 'DIRECT';
+		const newRuleTypeLbl = el('span', { textContent: 'DOMAIN-SUFFIX' });
+		const newRuleTypeBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => openPicker('选择规则类型', PICKER_OPTIONS.rule_type, newRuleType, (v) => {
+				newRuleType = v;
+				newRuleTypeLbl.textContent = v;
+			})
+		}, [newRuleTypeLbl, el('span', { innerHTML: ICONS.chevron })]);
+
+		const newRuleValueInp = el('input', {
+			type: 'text',
+			className: 'cd-input',
+			placeholder: '匹配值，例如 example.com / 1.1.1.1/32 / youtube'
+		});
+
+		const newRuleTargetLbl = el('span', { textContent: targetDisplay(newRuleTarget) });
+		const newRuleTargetBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: async () => {
+				await refreshProfileGroups();
+				openPicker('选择目标出站', buildTargetOptions(false), newRuleTarget, (v) => {
+					newRuleTarget = v;
+					newRuleTargetLbl.textContent = targetDisplay(v);
+				});
+			}
+		}, [newRuleTargetLbl, el('span', { innerHTML: ICONS.chevron })]);
+
+		const customRulesTbody = el('tbody');
+		const renderCustomRules = () => {
+			customRulesTbody.innerHTML = '';
+			if (shuntDraft.custom_rules.length === 0) {
+				customRulesTbody.appendChild(el('tr', null, [
+					el('td', { colSpan: '4', textContent: '暂无自定义规则，可在上方选择类型、填写匹配值并指定出站策略组。' })
+				]));
+				return;
+			}
+			shuntDraft.custom_rules.forEach((ruleStr, idx) => {
+				const parts = String(ruleStr).split(',');
+				const rType = parts[0] || '';
+				const rVal = parts[1] || '';
+				const rTgt = parts[2] || '';
+				customRulesTbody.appendChild(el('tr', null, [
+					el('td', null, [el('span', { className: 'cd-badge', textContent: rType })]),
+					el('td', { className: 'cd-num', textContent: rVal }),
+					el('td', null, [el('span', { className: 'cd-badge cd-badge-active', textContent: rTgt })]),
+					el('td', null, [
+						el('div', { className: 'cd-chip-row' }, [
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-sand cd-btn-sm',
+								textContent: '上移',
+								disabled: idx === 0,
+								onClick: () => {
+									const tmp = shuntDraft.custom_rules[idx - 1];
+									shuntDraft.custom_rules[idx - 1] = shuntDraft.custom_rules[idx];
+									shuntDraft.custom_rules[idx] = tmp;
+									renderCustomRules();
+								}
+							}),
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-danger cd-btn-sm',
+								textContent: '删除',
+								onClick: () => {
+									shuntDraft.custom_rules.splice(idx, 1);
+									renderCustomRules();
+								}
+							})
+						])
+					])
+				]));
+			});
+		};
+		renderCustomRules();
+
+		// DNS split & LAN ACL controls
+		const dnsCnPolicySw = el('button', {
+			type: 'button',
+			role: 'switch',
+			className: 'cd-switch',
+			'aria-label': '国内域名直连 DNS 策略',
+			'aria-checked': shuntDraft.dns_cn_policy ? 'true' : 'false',
+			onClick: () => {
+				shuntDraft.dns_cn_policy = !shuntDraft.dns_cn_policy;
+				dnsCnPolicySw.setAttribute('aria-checked', shuntDraft.dns_cn_policy ? 'true' : 'false');
+			}
+		});
+		const taDnsNameserver = el('textarea', {
+			className: 'cd-textarea cd-textarea-sm',
+			spellcheck: 'false',
+			placeholder: '每行一个国内 DNS / DoH，例如：\nhttps://dns.alidns.com/dns-query\nhttps://doh.pub/dns-query',
+			value: shuntDraft.dns_nameserver.join('\n')
+		});
+		const taDnsFallback = el('textarea', {
+			className: 'cd-textarea cd-textarea-sm',
+			spellcheck: 'false',
+			placeholder: '每行一个海外 DNS / DoH，例如：\nhttps://1.1.1.1/dns-query\nhttps://dns.google/dns-query',
+			value: shuntDraft.dns_fallback.join('\n')
+		});
+		const taFakeIpFilter = el('textarea', {
+			className: 'cd-textarea cd-textarea-sm',
+			spellcheck: 'false',
+			placeholder: '每行一个跳过 Fake-IP 的域名，例如：\n*.lan\n*.ts.net',
+			value: shuntDraft.fake_ip_filter.join('\n')
+		});
+
+		const lanAclModeVal = el('span', { textContent: optionLabel('lan_acl_mode', shuntDraft.lan_acl_mode) });
+		const lanAclModeBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => openPicker('局域网设备代理策略', PICKER_OPTIONS.lan_acl_mode, shuntDraft.lan_acl_mode, (v, lbl) => {
+				shuntDraft.lan_acl_mode = v;
+				lanAclModeVal.textContent = lbl;
+			})
+		}, [lanAclModeVal, el('span', { innerHTML: ICONS.chevron })]);
+
+		const taLanIps = el('textarea', {
+			className: 'cd-textarea cd-textarea-sm',
+			spellcheck: 'false',
+			placeholder: '每行一个局域网 IP 或 CIDR，例如：\n192.168.6.50\n192.168.6.100/32',
+			value: shuntDraft.lan_acl_ips.join('\n')
+		});
+		const taLanMacs = el('textarea', {
+			className: 'cd-textarea cd-textarea-sm',
+			spellcheck: 'false',
+			placeholder: '每行一个设备 MAC 地址，例如：\nAA:BB:CC:DD:EE:FF',
+			value: shuntDraft.lan_acl_macs.join('\n')
+		});
+
+		const saveShuntConfig = async (applyReload) => {
+			if (!uci.get('concord', 'shunt')) {
+				uci.add('concord', 'shunt', 'shunt');
+			}
+			uci.set('concord', 'shunt', 'enabled', shuntDraft.enabled ? '1' : '0');
+			uci.set('concord', 'shunt', 'apply_mode', shuntDraft.apply_mode);
+			uci.set('concord', 'shunt', 'route_ads', shuntDraft.route_ads);
+			uci.set('concord', 'shunt', 'route_aigc', shuntDraft.route_aigc);
+			uci.set('concord', 'shunt', 'route_streaming', shuntDraft.route_streaming);
+			uci.set('concord', 'shunt', 'route_google', shuntDraft.route_google);
+			uci.set('concord', 'shunt', 'route_telegram', shuntDraft.route_telegram);
+			uci.set('concord', 'shunt', 'route_cn', shuntDraft.route_cn);
+			uci.set('concord', 'shunt', 'route_default', shuntDraft.route_default);
+			uci.set('concord', 'shunt', 'direct_domains', linesToArray(taDirectDomains.value));
+			uci.set('concord', 'shunt', 'direct_ips', linesToArray(taDirectIps.value));
+			uci.set('concord', 'shunt', 'proxy_domains', linesToArray(taProxyDomains.value));
+			uci.set('concord', 'shunt', 'custom_rule', shuntDraft.custom_rules);
+
+			uci.set('concord', 'mixin', 'dns_cn_policy', shuntDraft.dns_cn_policy ? '1' : '0');
+			const ns = linesToArray(taDnsNameserver.value);
+			const fb = linesToArray(taDnsFallback.value);
+			const fi = linesToArray(taFakeIpFilter.value);
+			if (ns.length > 0) uci.set('concord', 'mixin', 'dns_nameserver', ns);
+			if (fb.length > 0) uci.set('concord', 'mixin', 'dns_fallback', fb);
+			uci.set('concord', 'mixin', 'fake_ip_filter', fi);
+
+			uci.set('concord', 'proxy', 'lan_acl_mode', shuntDraft.lan_acl_mode);
+			uci.set('concord', 'proxy', 'lan_acl_ips', linesToArray(taLanIps.value));
+			uci.set('concord', 'proxy', 'lan_acl_macs', linesToArray(taLanMacs.value));
+
+			await uci.save();
+			await uci.apply();
+			if (applyReload && state.status.running) {
+				await api.serviceAction('reload');
+				showToast('分流规则已保存并热重载生效');
+			} else {
+				showToast('分流规则已保存至 UCI');
+			}
+			await refreshStatus();
+		};
+
+		panels.shunt = el('div', { className: 'cd-panel' + (state.tab === 'shunt' ? ' is-active' : '') }, [
+			el('div', { className: 'cd-card-stack' }, [
+				el('section', { className: 'cd-card' }, [
+					el('div', { className: 'cd-card-head' }, [
+						el('div', null, [
+							el('h2', { className: 'cd-card-title', textContent: '场景分流策略' }),
+							el('p', { className: 'cd-card-desc', textContent: '按业务类别直接指定出站策略组（自动读取当前配置中的全部策略组，无需手写 YAML）。' })
+						])
+					]),
+					el('div', { className: 'cd-list' }, [
+						el('div', { className: 'cd-row' }, [
+							el('div', { className: 'cd-row-info' }, [
+								el('span', { className: 'cd-row-label', textContent: '启用可视化分流规则引擎' }),
+								el('span', { className: 'cd-row-hint', textContent: '由 mixin.uc 在合成运行时配置时自动注入以下分流规则' })
+							]),
+							shuntEnableSw
+						]),
+						el('div', { className: 'cd-row' }, [
+							el('div', { className: 'cd-row-info' }, [
+								el('span', { className: 'cd-row-label', textContent: '规则生效模式' }),
+								el('span', { className: 'cd-row-hint', textContent: '选择插在原订阅规则最前，或完全接管分流规则' })
+							]),
+							applyModeBtn
+						]),
+						makeTargetPickerRow('AIGC 智能服务', 'OpenAI / ChatGPT / Claude / Gemini / Perplexity', 'route_aigc'),
+						makeTargetPickerRow('海外流媒体', 'YouTube / Netflix / Disney+ / TikTok', 'route_streaming'),
+						makeTargetPickerRow('Google 与 Play 商店', 'Google / GoogleAPIs / Gstatic / Play', 'route_google'),
+						makeTargetPickerRow('Telegram', 'GEOSITE telegram 与 GEOIP telegram', 'route_telegram'),
+						makeTargetPickerRow('广告与追踪拦截', 'GEOSITE category-ads-all（建议 REJECT）', 'route_ads'),
+						makeTargetPickerRow('中国大陆直连', 'GEOSITE cn + GEOIP private + GEOIP CN', 'route_cn'),
+						makeTargetPickerRow('默认兜底策略 (MATCH)', '仅在“完全接管分流规则”模式下作为最终兜底', 'route_default')
+					])
+				]),
+
+				el('section', { className: 'cd-card' }, [
+					el('div', { className: 'cd-card-head' }, [
+						el('div', null, [
+							el('h2', { className: 'cd-card-title', textContent: '直连与代理白名单' }),
+							el('p', { className: 'cd-card-desc', textContent: '最高优先级规则，每行一条；直连白名单始终优先于场景分流和订阅规则。' })
+						])
+					]),
+					el('div', { className: 'cd-grid-2', style: 'margin-bottom:0' }, [
+						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: '直连域名白名单 (DIRECT)' }),
+							taDirectDomains
+						]),
+						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: '直连 IP / CIDR 白名单 (IPv4 & IPv6)' }),
+							taDirectIps
+						])
+					]),
+					el('div', { className: 'cd-field-group', style: 'margin-top:16px' }, [
+						el('label', { className: 'cd-field-label', textContent: '强制走代理的域名后缀' }),
+						taProxyDomains
+					])
+				]),
+
+				el('section', { className: 'cd-card' }, [
+					el('div', { className: 'cd-card-head' }, [
+						el('div', null, [
+							el('h2', { className: 'cd-card-title', textContent: '自定义分流规则' }),
+							el('p', { className: 'cd-card-desc', textContent: '按从上到下顺序优先匹配，支持任意域名、IP 网段、GeoSite、GeoIP 与目标端口。' })
+						])
+					]),
+					el('div', { className: 'cd-form-inline' }, [
+						newRuleTypeBtn,
+						newRuleValueInp,
+						newRuleTargetBtn,
+						el('button', {
+							type: 'button',
+							className: 'cd-btn cd-btn-primary',
+							textContent: '添加规则',
+							onClick: () => {
+								const val = newRuleValueInp.value.trim();
+								if (!val) {
+									showToast('请先输入匹配内容');
+									return;
+								}
+								const isIp = newRuleType === 'IP-CIDR' || newRuleType === 'IP-CIDR6' || newRuleType === 'GEOIP';
+								const line = isIp
+									? (newRuleType + ',' + val + ',' + newRuleTarget + ',no-resolve')
+									: (newRuleType + ',' + val + ',' + newRuleTarget);
+								shuntDraft.custom_rules.push(line);
+								newRuleValueInp.value = '';
+								renderCustomRules();
+								showToast('已添加规则：' + line);
+							}
+						})
+					]),
+					el('div', { className: 'cd-table-wrap' }, [
+						el('table', { className: 'cd-table' }, [
+							el('thead', null, [
+								el('tr', null, [
+									el('th', { textContent: '类型' }),
+									el('th', { textContent: '匹配值' }),
+									el('th', { textContent: '目标出站' }),
+									el('th', { textContent: '操作' })
+								])
+							]),
+							customRulesTbody
+						])
+					])
+				]),
+
+				el('div', { className: 'cd-grid-2', style: 'margin-bottom:0' }, [
+					el('section', { className: 'cd-card cd-card-stack' }, [
+						el('div', { className: 'cd-card-head', style: 'margin-bottom:0' }, [
+							el('h2', { className: 'cd-card-title', textContent: 'DNS 分流策略' })
+						]),
+						el('div', { className: 'cd-row' }, [
+							el('div', { className: 'cd-row-info' }, [
+								el('span', { className: 'cd-row-label', textContent: '国内域名优先国内 DNS (geosite:cn)' }),
+								el('span', { className: 'cd-row-hint', textContent: '避免国内 CDN 绕路，同时防止海外域名 DNS 污染' })
+							]),
+							dnsCnPolicySw
+						]),
+						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: '国内 DNS / DoH (nameserver)' }),
+							taDnsNameserver
+						]),
+						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: '海外防污染 DoH (fallback)' }),
+							taDnsFallback
+						]),
+						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: 'Fake-IP 排除域名 (fake-ip-filter)' }),
+							taFakeIpFilter
+						])
+					]),
+
+					el('section', { className: 'cd-card cd-card-stack' }, [
+						el('div', { className: 'cd-card-head', style: 'margin-bottom:0' }, [
+							el('h2', { className: 'cd-card-title', textContent: '局域网设备访问控制' })
+						]),
+						el('div', { className: 'cd-row' }, [
+							el('div', { className: 'cd-row-info' }, [
+								el('span', { className: 'cd-row-label', textContent: '设备代理范围' }),
+								el('span', { className: 'cd-row-hint', textContent: '在 nftables 层按源 IP 或 MAC 精确分流' })
+							]),
+							lanAclModeBtn
+						]),
+						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: '设备 IPv4 地址 / 网段列表' }),
+							taLanIps
+						]),
+						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: '设备 MAC 地址列表' }),
+							taLanMacs
+						])
+					])
+				]),
+
+				el('section', { className: 'cd-card' }, [
+					el('div', { className: 'cd-card-head', style: 'margin-bottom:0' }, [
+						el('div', null, [
+							el('h3', { className: 'cd-card-title', textContent: '保存并应用分流规则' }),
+							el('p', { className: 'cd-card-desc', textContent: '保存后会由 ucode 重新合成 runtime.yaml，通过 concord -t 预检并触发 SIGHUP 热重载。' })
+						]),
+						el('div', { className: 'cd-chip-row' }, [
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-sand',
+								textContent: '仅保存规则',
+								onClick: () => saveShuntConfig(false)
+							}),
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-primary',
+								textContent: '保存并热重载',
+								onClick: () => saveShuntConfig(true)
+							})
+						])
+					])
+				])
 			])
 		]);
 
