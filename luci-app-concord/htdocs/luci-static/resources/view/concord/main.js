@@ -495,22 +495,90 @@ return view.extend({
 			className: 'cd-input',
 			placeholder: '留空自动拉取 concord-net/concord 最新 Release，或填自定义下载链接'
 		});
+		refs.coreUploadMeta = el('span', { className: 'cd-upload-meta', textContent: '' });
+		refs.coreProgressFill = el('div', { className: 'cd-progress-fill' });
+		refs.coreProgressBar = el('div', { className: 'cd-progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0' }, [
+			refs.coreProgressFill
+		]);
+		refs.coreUploadStatus = el('div', { className: 'cd-upload-status', hidden: true }, [
+			refs.coreUploadMeta,
+			refs.coreProgressBar
+		]);
+		const setUploadProgress = (pct) => {
+			const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+			refs.coreProgressFill.style.transform = 'scaleX(' + (clamped / 100) + ')';
+			refs.coreProgressBar.setAttribute('aria-valuenow', String(clamped));
+		};
+		refs.coreFileInput = el('input', {
+			type: 'file',
+			hidden: true,
+			accept: '.gz,.tgz,.bin,application/gzip,application/octet-stream,*',
+			onChange: async () => {
+				const file = refs.coreFileInput.files && refs.coreFileInput.files[0];
+				refs.coreFileInput.value = '';
+				if (!file) return;
+				if (file.size === 0) {
+					showToast('所选文件为空');
+					return;
+				}
+				refs.coreUploadBtn.disabled = true;
+				refs.coreDlBtn.disabled = true;
+				refs.coreUploadBtn.setAttribute('aria-busy', 'true');
+				refs.coreUploadStatus.hidden = false;
+				setUploadProgress(0);
+				refs.coreUploadMeta.textContent = '准备上传：' + file.name + ' (' + fmtBytes(file.size) + ')';
+				try {
+					await api.uploadCoreFile(file, (pct, loaded, total) => {
+						setUploadProgress(pct);
+						refs.coreUploadMeta.textContent = '正在上传 ' + file.name + '：' + pct + '% (' + fmtBytes(loaded) + ' / ' + fmtBytes(total) + ')';
+					});
+					setUploadProgress(100);
+					refs.coreUploadMeta.textContent = '上传完成，正在解压并校验核心架构 (--version)...';
+					const res = await api.installUploadedCore(file.name);
+					if (res && res.ok) {
+						refs.coreUploadMeta.textContent = '本地核心安装成功：' + (res.output || '完成');
+						showToast('本地核心就绪：' + (res.output || '完成') + (state.status.running ? '（重启服务后生效）' : ''));
+						await refreshStatus(true);
+					} else {
+						const errTxt = (res && res.output) || '安装失败，请检查文件格式与 CPU 架构';
+						refs.coreUploadMeta.textContent = '安装失败：' + errTxt;
+						showToast('本地核心安装失败：' + errTxt.slice(0, 90));
+					}
+				} catch (err) {
+					const em = (err && err.message) || String(err);
+					refs.coreUploadMeta.textContent = '上传出错：' + em;
+					showToast('上传失败：' + em.slice(0, 90));
+				} finally {
+					refs.coreUploadBtn.disabled = false;
+					refs.coreDlBtn.disabled = false;
+					refs.coreUploadBtn.removeAttribute('aria-busy');
+				}
+			}
+		});
+		refs.coreUploadBtn = el('button', {
+			type: 'button',
+			className: 'cd-btn cd-btn-sand',
+			textContent: '本地上传核心',
+			onClick: () => refs.coreFileInput.click()
+		});
 		refs.coreDlBtn = el('button', {
 			type: 'button',
 			className: 'cd-btn cd-btn-primary',
 			textContent: '下载或更新核心',
 			onClick: async () => {
 				refs.coreDlBtn.disabled = true;
+				refs.coreUploadBtn.disabled = true;
 				refs.coreDlBtn.setAttribute('aria-busy', 'true');
 				showToast('正在下载 Concord 核心并校验 SHA256');
 				try {
 					const res = await api.downloadCore(refs.customCoreUrl.value.trim());
 					showToast(res && res.ok ? '核心就绪：' + (res.output || '完成') : '下载失败：' + (res && res.output ? res.output.slice(0, 90) : '请检查网络或镜像'));
-					await refreshStatus();
+					await refreshStatus(true);
 				} catch (err) {
 					showToast('下载出错：' + (err.message || err));
 				} finally {
 					refs.coreDlBtn.disabled = false;
+					refs.coreUploadBtn.disabled = false;
 					refs.coreDlBtn.removeAttribute('aria-busy');
 				}
 			}
@@ -520,13 +588,18 @@ return view.extend({
 			el('div', { className: 'cd-card-head' }, [
 				el('div', null, [
 					el('h2', { className: 'cd-card-title', textContent: '核心二进制管理' }),
-					el('p', { className: 'cd-card-desc', textContent: '官方 linux-musl 核心自带 jemalloc 低内存回收。33MB 小闪存路由器推荐使用 tmpfs 内存模式，避免挤占 /overlay。' })
+					el('p', { className: 'cd-card-desc', textContent: '支持在线拉取或本地上传 Concord 二进制 / .tar.gz / .gz 包（自动校验架构并原子替换）。33MB 小闪存推荐 tmpfs 内存模式。' })
 				])
 			]),
 			el('div', { className: 'cd-form-inline' }, [
 				refs.customCoreUrl,
-				refs.coreDlBtn
-			])
+				el('div', { className: 'cd-chip-row' }, [
+					refs.coreDlBtn,
+					refs.coreUploadBtn,
+					refs.coreFileInput
+				])
+			]),
+			refs.coreUploadStatus
 		]);
 
 		panels.overview = el('div', { className: 'cd-panel' + (state.tab === 'overview' ? ' is-active' : '') }, [

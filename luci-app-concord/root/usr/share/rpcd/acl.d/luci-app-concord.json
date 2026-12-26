@@ -22,7 +22,8 @@
 			"file": {
 				"/etc/concord/profiles/*": [ "write" ],
 				"/etc/concord/subscriptions/*": [ "write" ],
-				"/etc/concord/mixin.yaml": [ "write" ]
+				"/etc/concord/mixin.yaml": [ "write" ],
+				"/tmp/concord-upload.bin": [ "write" ]
 			}
 		}
 	}

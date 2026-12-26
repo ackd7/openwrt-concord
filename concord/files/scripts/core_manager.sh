@@ -211,43 +211,56 @@ cmd_download() {
 		concord_log "Core" "SHA256 verified (${actual})."
 	fi
 
+	install_from_file "$tmp_file" "$path" "${asset_name:-download}" || exit 1
+}
+
+is_elf_file() {
+	ucode -e 'import { open } from "fs"; const f = open(ARGV[0], "r"); if (!f) exit(1); const b = f.read(4); f.close(); exit(b == "\x7fELF" ? 0 : 1);' "$1" 2>/dev/null
+}
+
+install_from_file() {
+	local tmp_file="$1"
+	local path="$2"
+	local label="$3"
 	local dest_dir
 	dest_dir="$(dirname "$path")"
 	local candidate=""
-	case "$asset_name" in
-		*.tar.gz|*.tgz)
-			local tar_list
-			if ! tar_list="$(tar -tzf "$tmp_file" 2>/dev/null)"; then
-				concord_log "Core" "Invalid or corrupt tar.gz archive."
-				rm -rf /tmp/concord/dl/*
-				exit 1
-			fi
-			if printf '%s\n' "$tar_list" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
-				concord_log "Core" "Refusing to extract archive with unsafe paths."
-				echo "Unsafe paths in archive" >&2
-				rm -rf /tmp/concord/dl/*
-				exit 1
-			fi
-			tar -xzf "$tmp_file" -C /tmp/concord/dl
-			candidate="$(find /tmp/concord/dl -maxdepth 2 -type f \( -name 'concord' -o -name 'concord-*' \) ! -name '*.tar.gz' ! -name 'SHA256SUMS' | head -n 1)"
-			if [ -z "$candidate" ]; then
-				concord_log "Core" "Failed to locate concord binary inside archive."
-				rm -rf /tmp/concord/dl/*
-				exit 1
-			fi
-			;;
-		*)
-			candidate="$tmp_file"
-			;;
-	esac
+	local tar_list=""
+
+	if tar_list="$(tar -tzf "$tmp_file" 2>/dev/null)" && [ -n "$tar_list" ]; then
+		if printf '%s\n' "$tar_list" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+			concord_log "Core" "Refusing to extract archive with unsafe paths (${label})."
+			echo "Unsafe paths in archive" >&2
+			rm -rf /tmp/concord/dl/*
+			return 1
+		fi
+		tar -xzf "$tmp_file" -C /tmp/concord/dl
+		candidate="$(find /tmp/concord/dl -maxdepth 2 -type f \( -name 'concord' -o -name 'concord-*' \) ! -name '*.tar.gz' ! -name '*.tgz' ! -name '*.so*' ! -name 'SHA256SUMS' ! -name 'upload.tmp' ! -name 'download.tmp' | head -n 1)"
+		if [ -z "$candidate" ]; then
+			concord_log "Core" "Failed to locate concord binary inside archive (${label})."
+			echo "Failed to locate concord binary inside archive" >&2
+			rm -rf /tmp/concord/dl/*
+			return 1
+		fi
+	elif is_elf_file "$tmp_file"; then
+		candidate="$tmp_file"
+	elif gzip -dc "$tmp_file" > /tmp/concord/dl/concord.unpacked 2>/dev/null && is_elf_file /tmp/concord/dl/concord.unpacked; then
+		candidate="/tmp/concord/dl/concord.unpacked"
+	else
+		concord_log "Core" "Unsupported file format (${label}): expected Concord ELF binary, .gz, or .tar.gz archive."
+		echo "Unsupported file format: expected Concord ELF binary or .tar.gz archive" >&2
+		rm -rf /tmp/concord/dl/*
+		return 1
+	fi
 
 	chmod +x "$candidate"
 	local ver
 	ver="$(LD_LIBRARY_PATH="$(dirname "$candidate"):/usr/lib:/lib" "$candidate" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
 	if [ -z "$ver" ]; then
-		concord_log "Core" "New binary failed --version verification; keeping the existing installation."
+		concord_log "Core" "New binary (${label}) failed --version verification (wrong CPU architecture or corrupt binary); keeping existing installation."
+		echo "Binary failed --version verification (check CPU architecture)" >&2
 		rm -rf /tmp/concord/dl/*
-		exit 1
+		return 1
 	fi
 
 	# Back up the old binary, atomically install the verified candidate, roll back on failure
@@ -257,13 +270,15 @@ cmd_download() {
 	if [ -f "$path" ]; then
 		if ! cp -p "$path" "$backup"; then
 			concord_log "Core" "Failed to back up ${path}."
+			echo "Failed to back up existing binary" >&2
 			rm -rf /tmp/concord/dl/*
-			exit 1
+			return 1
 		fi
 		had_old=1
 	fi
 	if ! { mv -f "$candidate" "$staged" && mv -f "$staged" "$path"; }; then
 		concord_log "Core" "Failed to install new binary at ${path}; rolling back."
+		echo "Failed to install binary at ${path} (check free space)" >&2
 		rm -f "$staged"
 		if [ "$had_old" = 1 ]; then
 			mv -f "$backup" "$path" 2>/dev/null || true
@@ -271,7 +286,7 @@ cmd_download() {
 			rm -f "$path"
 		fi
 		rm -rf /tmp/concord/dl/*
-		exit 1
+		return 1
 	fi
 	if [ "$had_old" = 1 ]; then
 		rm -f "$backup"
@@ -283,8 +298,55 @@ cmd_download() {
 	done
 
 	rm -rf /tmp/concord/dl/*
-	concord_log "Core" "Installed ${ver} to ${path}."
+	concord_log "Core" "Installed ${ver} to ${path} (${label})."
 	echo "$ver"
+}
+
+cmd_install_local() {
+	local src_file="$1"
+	local orig_name="${2:-uploaded-core}"
+	local storage path
+	storage="$(uci -q get concord.config.core_storage || echo tmpfs)"
+	path="$(concord_resolve_binary)"
+
+	case "$src_file" in
+		/tmp/*) ;;
+		*)
+			echo "Refusing local install outside /tmp" >&2
+			exit 1
+			;;
+	esac
+	case "$src_file" in
+		*..*)
+			echo "Invalid upload path" >&2
+			exit 1
+			;;
+	esac
+	if [ ! -f "$src_file" ] || [ ! -s "$src_file" ]; then
+		rm -f "$src_file" 2>/dev/null || true
+		echo "Uploaded file not found or empty" >&2
+		exit 1
+	fi
+
+	if [ "$storage" = "persistent" ]; then
+		local overlay_kb src_kb
+		overlay_kb="$(get_overlay_free_kb)"
+		src_kb="$(du -k "$src_file" 2>/dev/null | awk '{print $1}')"
+		if [ -n "$overlay_kb" ] && [ -n "$src_kb" ] && [ "$overlay_kb" -lt "$src_kb" ]; then
+			concord_log "Core" "Warning: /overlay free space (${overlay_kb} KB) may be insufficient for uploaded core (${src_kb} KB)."
+		fi
+	fi
+
+	mkdir -p "$(dirname "$path")" /tmp/concord/dl
+	rm -rf /tmp/concord/dl/*
+	local tmp_file="/tmp/concord/dl/upload.tmp"
+	if ! mv -f "$src_file" "$tmp_file"; then
+		rm -f "$src_file" 2>/dev/null || true
+		echo "Failed to stage uploaded file" >&2
+		exit 1
+	fi
+
+	install_from_file "$tmp_file" "$path" "upload:${orig_name}" || exit 1
 }
 
 case "${1:-status}" in
@@ -294,8 +356,11 @@ case "${1:-status}" in
 	download)
 		cmd_download "$2"
 		;;
+	install_local)
+		cmd_install_local "$2" "$3"
+		;;
 	*)
-		echo "Usage: $0 {status|download [custom_url]}" >&2
+		echo "Usage: $0 {status|download [custom_url]|install_local <tmp_file> [name]}" >&2
 		exit 1
 		;;
 esac

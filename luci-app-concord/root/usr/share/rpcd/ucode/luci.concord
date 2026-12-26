@@ -257,6 +257,30 @@ const methods = {
 			if (!p) return { ok: false, error: 'failed to spawn downloader' };
 			const out = trim(p.read('all') || '');
 			const rc = p.close();
+			cached_core_ver_key = '';
+			return { ok: rc == 0, output: out, core: get_core_status() };
+		}
+	},
+
+	install_uploaded_core: {
+		args: { filename: '' },
+		call: function(req) {
+			const uploadPath = '/tmp/concord-upload.bin';
+			if (!access(uploadPath, 'r')) {
+				return { ok: false, output: '未找到已上传的文件，请重新上传' };
+			}
+			const rawName = '' + (req.args?.filename || 'uploaded-core');
+			const cleanName = replace(rawName, /[^A-Za-z0-9._-]/g, '_') || 'uploaded-core';
+			const cmd = `/etc/concord/scripts/core_manager.sh install_local ${shellquote(uploadPath)} ${shellquote(cleanName)} 2>&1`;
+			const p = popen(cmd);
+			if (!p) {
+				unlink(uploadPath);
+				return { ok: false, output: '无法启动核心安装程序' };
+			}
+			const out = trim(p.read('all') || '');
+			const rc = p.close();
+			unlink(uploadPath);
+			cached_core_ver_key = '';
 			return { ok: rc == 0, output: out, core: get_core_status() };
 		}
 	},

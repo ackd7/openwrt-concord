@@ -19,6 +19,12 @@ const callDownloadCore = rpc.declare({
 	params: ['url']
 });
 
+const callInstallUploadedCore = rpc.declare({
+	object: 'luci.concord',
+	method: 'install_uploaded_core',
+	params: ['filename']
+});
+
 const callTestProfile = rpc.declare({
 	object: 'luci.concord',
 	method: 'test_profile'
@@ -102,6 +108,38 @@ return baseclass.extend({
 	status: () => callStatus(),
 	serviceAction: (action) => callServiceAction(action),
 	downloadCore: (url) => callDownloadCore(url || ''),
+	installUploadedCore: (filename) => callInstallUploadedCore(filename || ''),
+	uploadCoreFile: (file, onProgress) => new Promise((resolve, reject) => {
+		const cgiBase = (typeof L !== 'undefined' && L.env && L.env.cgi_base) ? L.env.cgi_base : '/cgi-bin';
+		const sid = rpc.getSessionID();
+		const form = new FormData();
+		form.append('sessionid', sid);
+		form.append('filename', '/tmp/concord-upload.bin');
+		form.append('filemode', '0644');
+		form.append('filedata', file);
+
+		const xhr = new XMLHttpRequest();
+		xhr.open('POST', cgiBase + '/cgi-upload', true);
+		xhr.timeout = 0;
+		xhr.upload.onprogress = (ev) => {
+			if (ev.lengthComputable && typeof onProgress === 'function') {
+				onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)), ev.loaded, ev.total);
+			}
+		};
+		xhr.onload = () => {
+			let reply = null;
+			try { reply = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
+			if (xhr.status >= 200 && xhr.status < 300 && !(reply && reply.failure)) {
+				resolve(reply || { ok: true });
+			} else {
+				const msg = (reply && (reply.message || reply.failure)) || ('HTTP ' + xhr.status);
+				reject(new Error(msg));
+			}
+		};
+		xhr.onerror = () => reject(new Error('网络传输中断'));
+		xhr.onabort = () => reject(new Error('上传已取消'));
+		xhr.send(form);
+	}),
 	testProfile: () => callTestProfile(),
 	listProfiles: () => callListProfiles(),
 	readFile: (kind, name) => callReadFile(kind, name || ''),
