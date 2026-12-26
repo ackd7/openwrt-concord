@@ -90,6 +90,9 @@ const direct_domains = uci_array(uci.get('concord', 'shunt', 'direct_domains'));
 const direct_ips = uci_array(uci.get('concord', 'shunt', 'direct_ips'));
 const proxy_domains = uci_array(uci.get('concord', 'shunt', 'proxy_domains'));
 const custom_rules = uci_array(uci.get('concord', 'shunt', 'custom_rule'));
+// Optional node-name exclusion keywords (case-insensitive substring match).
+// Applied to the profile's top-level proxies and every proxy-group member list.
+const exclude_nodes = uci_array(uci.get('concord', 'shunt', 'exclude_nodes'));
 
 const use_redirect = !core_only && proxy_enabled && tcp_mode == 'redirect';
 const use_tproxy = !core_only && proxy_enabled && (tcp_mode == 'tproxy' || udp_mode == 'tproxy');
@@ -223,6 +226,687 @@ function resolveTarget(t) {
 	if (validTargets[t]) return t;
 	warn(`[concord] warning: policy group "${t}" not found in proxy-groups; rule skipped\n`);
 	return null;
+}
+
+// ---------------------------------------------------------------------------
+// Node exclusion helpers (concord.shunt.exclude_nodes)
+//
+// The runtime profile is synthesized without a YAML library, so these helpers
+// work on the small YAML subset Clash/Mihomo profiles use:
+//   * block sequences (`- name: ...`, `- type: ...` with `name:` on a later
+//     line, and indentless sequences directly below a mapping key)
+//   * flow sequences / maps (`proxies: [a, b]`, `- {name: ..., ...}`)
+// Retained entries are emitted byte-for-byte; only excluded entries disappear.
+// ---------------------------------------------------------------------------
+const excludePatterns = [];
+for (let i = 0; i < length(exclude_nodes); i++) {
+	const kw = lc(trim('' + (exclude_nodes[i] ?? '')));
+	if (length(kw) > 0) push(excludePatterns, kw);
+}
+const excludeActive = length(excludePatterns) > 0;
+
+function matchesExclude(name) {
+	if (!excludeActive) return false;
+	const n = lc('' + (name ?? ''));
+	for (let i = 0; i < length(excludePatterns); i++) {
+		if (index(n, excludePatterns[i]) >= 0) return true;
+	}
+	return false;
+}
+
+// Built-in policies and policy groups are references, never nodes to exclude.
+function isProtectedTarget(name) {
+	return validTargets[name] === true || name == 'REJECT-DROP' || name == 'COMPATIBLE' || name == 'GLOBAL';
+}
+
+function spaces(n) {
+	let out = '';
+	for (let i = 0; i < n; i++) out += ' ';
+	return out;
+}
+
+function leadingIndent(line) {
+	let n = 0;
+	while (n < length(line)) {
+		const ch = substr(line, n, 1);
+		if (ch != ' ' && ch != '\t') break;
+		n++;
+	}
+	return n;
+}
+
+function isBlankOrComment(line) {
+	const t = trim(line ?? '');
+	return t == '' || substr(t, 0, 1) == '#';
+}
+
+// Remove a trailing YAML comment while respecting quoted scalars.
+function stripYamlComment(s) {
+	const str = '' + (s ?? '');
+	let quote = '';
+	let out = '';
+	for (let i = 0; i < length(str); i++) {
+		const ch = substr(str, i, 1);
+		if (quote != '') {
+			out += ch;
+			if (quote == "'") {
+				if (ch == "'") {
+					if (substr(str, i + 1, 1) == "'") {
+						out += "'";
+						i++;
+					} else {
+						quote = '';
+					}
+				}
+			} else if (ch == '\\') {
+				if (i + 1 < length(str)) {
+					out += substr(str, i + 1, 1);
+					i++;
+				}
+			} else if (ch == '"') {
+				quote = '';
+			}
+			continue;
+		}
+		if (ch == "'" || ch == '"') {
+			quote = ch;
+			out += ch;
+			continue;
+		}
+		if (ch == '#' && (i == 0 || substr(str, i - 1, 1) == ' ' || substr(str, i - 1, 1) == '\t')) break;
+		out += ch;
+	}
+	return out;
+}
+
+function hexNibble(ch) {
+	if (ch >= '0' && ch <= '9') return ord(ch) - ord('0');
+	if (ch >= 'a' && ch <= 'f') return ord(ch) - ord('a') + 10;
+	if (ch >= 'A' && ch <= 'F') return ord(ch) - ord('A') + 10;
+	return -1;
+}
+
+function hexValue(str, start, digits) {
+	if (start + digits > length(str)) return -1;
+	let v = 0;
+	for (let i = 0; i < digits; i++) {
+		const n = hexNibble(substr(str, start + i, 1));
+		if (n < 0) return -1;
+		v = v * 16 + n;
+	}
+	return v;
+}
+
+// Decode a single YAML scalar (plain, single-quoted or double-quoted).
+function decodeYamlScalar(raw) {
+	let s = trim(stripYamlComment('' + (raw ?? '')));
+	if (length(s) == 0) return '';
+	const q = substr(s, 0, 1);
+	if (q == "'") {
+		let out = '';
+		for (let i = 1; i < length(s); i++) {
+			const ch = substr(s, i, 1);
+			if (ch == "'") {
+				if (substr(s, i + 1, 1) == "'") {
+					out += "'";
+					i++;
+					continue;
+				}
+				break;
+			}
+			out += ch;
+		}
+		return out;
+	}
+	if (q == '"') {
+		let out = '';
+		for (let i = 1; i < length(s); i++) {
+			const ch = substr(s, i, 1);
+			if (ch == '"') break;
+			if (ch != '\\' || i + 1 >= length(s)) {
+				out += ch;
+				continue;
+			}
+			const e = substr(s, i + 1, 1);
+			i++;
+			if (e == 'n') out += '\n';
+			else if (e == 'r') out += '\r';
+			else if (e == 't') out += '\t';
+			else if (e == 'b') out += '\b';
+			else if (e == 'f') out += '\f';
+			else if (e == '0') out += chr(0);
+			else if (e == 'x') {
+				const v = hexValue(s, i + 1, 2);
+				if (v >= 0) {
+					out += chr(v);
+					i += 2;
+				} else {
+					out += 'x';
+				}
+			} else if (e == 'u') {
+				let v = hexValue(s, i + 1, 4);
+				if (v >= 0) {
+					i += 4;
+					// Combine UTF-16 surrogate pairs when present.
+					if (v >= 0xD800 && v <= 0xDBFF && substr(s, i + 1, 2) == '\\u') {
+						const lo = hexValue(s, i + 3, 4);
+						if (lo >= 0xDC00 && lo <= 0xDFFF) {
+							v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+							i += 6;
+						}
+					}
+					out += chr(v);
+				} else {
+					out += 'u';
+				}
+			} else {
+				// Covers \" \\ \/ and unknown escapes (drop the backslash).
+				out += e;
+			}
+		}
+		return out;
+	}
+	return s;
+}
+
+// Split flow-style text on top-level separators, ignoring separators inside
+// quotes or nested [] / {} / ().
+function splitFlowTopLevel(text, sep) {
+	const out = [];
+	let cur = '';
+	let quote = '';
+	let depth = 0;
+	for (let i = 0; i < length(text); i++) {
+		const ch = substr(text, i, 1);
+		if (quote != '') {
+			cur += ch;
+			if (quote == "'") {
+				if (ch == "'") {
+					if (substr(text, i + 1, 1) == "'") {
+						cur += "'";
+						i++;
+					} else {
+						quote = '';
+					}
+				}
+			} else if (ch == '\\') {
+				if (i + 1 < length(text)) {
+					cur += substr(text, i + 1, 1);
+					i++;
+				}
+			} else if (ch == '"') {
+				quote = '';
+			}
+			continue;
+		}
+		if (ch == "'" || ch == '"') {
+			quote = ch;
+			cur += ch;
+			continue;
+		}
+		if (ch == '[' || ch == '{' || ch == '(') {
+			depth++;
+			cur += ch;
+			continue;
+		}
+		if (ch == ']' || ch == '}' || ch == ')') {
+			if (depth > 0) depth--;
+			cur += ch;
+			continue;
+		}
+		if (ch == sep && depth == 0) {
+			if (length(trim(cur)) > 0) push(out, trim(cur));
+			cur = '';
+			continue;
+		}
+		cur += ch;
+	}
+	if (length(trim(cur)) > 0) push(out, trim(cur));
+	return out;
+}
+
+function flowInner(text, open, close) {
+	const t = trim(text);
+	if (length(t) >= 2 && substr(t, 0, 1) == open && substr(t, -1) == close)
+		return substr(t, 1, length(t) - 2);
+	return t;
+}
+
+function findFlowColon(text) {
+	let quote = '';
+	let depth = 0;
+	for (let i = 0; i < length(text); i++) {
+		const ch = substr(text, i, 1);
+		if (quote != '') {
+			if (quote == "'") {
+				if (ch == "'") {
+					if (substr(text, i + 1, 1) == "'") i++;
+					else quote = '';
+				}
+			} else if (ch == '\\') {
+				i++;
+			} else if (ch == '"') {
+				quote = '';
+			}
+			continue;
+		}
+		if (ch == "'" || ch == '"') { quote = ch; continue; }
+		if (ch == '[' || ch == '{' || ch == '(') { depth++; continue; }
+		if (ch == ']' || ch == '}' || ch == ')') { if (depth > 0) depth--; continue; }
+		if (ch == ':' && depth == 0) return i;
+	}
+	return -1;
+}
+
+function findMatchingFlowEnd(text, openPos) {
+	const open = substr(text, openPos, 1);
+	const close = open == '{' ? '}' : ']';
+	let quote = '';
+	let depth = 0;
+	for (let i = openPos; i < length(text); i++) {
+		const ch = substr(text, i, 1);
+		if (quote != '') {
+			if (quote == "'") {
+				if (ch == "'") {
+					if (substr(text, i + 1, 1) == "'") i++;
+					else quote = '';
+				}
+			} else if (ch == '\\') {
+				i++;
+			} else if (ch == '"') {
+				quote = '';
+			}
+			continue;
+		}
+		if (ch == "'" || ch == '"') { quote = ch; continue; }
+		if (ch == open) depth++;
+		else if (ch == close) {
+			depth--;
+			if (depth == 0) return i;
+		}
+	}
+	return -1;
+}
+
+function flowMapGet(text, wanted) {
+	const inner = flowInner(text, '{', '}');
+	const pairs = splitFlowTopLevel(inner, ',');
+	for (let i = 0; i < length(pairs); i++) {
+		const pos = findFlowColon(pairs[i]);
+		if (pos < 0) continue;
+		const key = decodeYamlScalar(substr(pairs[i], 0, pos));
+		if (key == wanted) return decodeYamlScalar(substr(pairs[i], pos + 1));
+	}
+	return '';
+}
+
+// Filter a flow sequence of group member names, e.g. `[a, 'b', DIRECT]`.
+// Built-in targets and other policy groups are never treated as nodes.
+function filterFlowMemberList(text) {
+	const inner = flowInner(trim(stripYamlComment(text)), '[', ']');
+	const entries = splitFlowTopLevel(inner, ',');
+	const kept = [];
+	for (let i = 0; i < length(entries); i++) {
+		const name = decodeYamlScalar(entries[i]);
+		if (matchesExclude(name) && !isProtectedTarget(name)) continue;
+		push(kept, entries[i]);
+	}
+	if (length(kept) == 0) return '[DIRECT]';
+	return '[' + join(', ', kept) + ']';
+}
+
+// Rewrite one inline policy-group map (`{name: G, proxies: [...]}`).
+function filterFlowGroupMap(text) {
+	const inner = flowInner(trim(stripYamlComment(text)), '{', '}');
+	const pairs = splitFlowTopLevel(inner, ',');
+	const outPairs = [];
+	for (let i = 0; i < length(pairs); i++) {
+		const pair = trim(pairs[i]);
+		const pos = findFlowColon(pair);
+		if (pos < 0) {
+			push(outPairs, pair);
+			continue;
+		}
+		const keyRaw = trim(substr(pair, 0, pos));
+		const key = decodeYamlScalar(keyRaw);
+		const valRaw = trim(substr(pair, pos + 1));
+		if (key == 'proxies' && substr(valRaw, 0, 1) == '[') {
+			push(outPairs, `${keyRaw}: ${filterFlowMemberList(valRaw)}`);
+		} else {
+			push(outPairs, pair);
+		}
+	}
+	return '{' + join(', ', outPairs) + '}';
+}
+
+// Filter top-level inline `proxies: [{name: ..., ...}, ...]`.
+function filterInlineProxiesValue(text) {
+	const inner = flowInner(trim(stripYamlComment(text)), '[', ']');
+	const entries = splitFlowTopLevel(inner, ',');
+	const kept = [];
+	for (let i = 0; i < length(entries); i++) {
+		const entry = trim(entries[i]);
+		const name = substr(entry, 0, 1) == '{' ? flowMapGet(entry, 'name') : decodeYamlScalar(entry);
+		if (matchesExclude(name)) continue;
+		push(kept, entry);
+	}
+	return '[' + join(', ', kept) + ']';
+}
+
+// Filter top-level inline `proxy-groups: [{name: ..., proxies: [...]}, ...]`.
+function filterInlineGroupsValue(text) {
+	const inner = flowInner(trim(stripYamlComment(text)), '[', ']');
+	const entries = splitFlowTopLevel(inner, ',');
+	const kept = [];
+	for (let i = 0; i < length(entries); i++) {
+		const entry = trim(entries[i]);
+		push(kept, substr(entry, 0, 1) == '{' ? filterFlowGroupMap(entry) : entry);
+	}
+	return '[' + join(', ', kept) + ']';
+}
+
+// Column where the first mapping key of a block sequence item begins.
+function blockItemKeyIndent(itemLines, seqIndent) {
+	const first = itemLines[0];
+	let p = seqIndent + 1;
+	while (p < length(first) && (substr(first, p, 1) == ' ' || substr(first, p, 1) == '\t')) p++;
+	if (p < length(first) && substr(first, p, 1) != '#') return p;
+	for (let i = 1; i < length(itemLines); i++) {
+		if (isBlankOrComment(itemLines[i])) continue;
+		return leadingIndent(itemLines[i]);
+	}
+	return p;
+}
+
+// Read the `name:` field of a block-style proxy item, including items whose
+// first key is not `name` (`- type: ...` followed by `  name: ...`).
+function blockItemName(itemLines, seqIndent) {
+	const first = itemLines[0];
+	let p = seqIndent + 1;
+	while (p < length(first) && (substr(first, p, 1) == ' ' || substr(first, p, 1) == '\t')) p++;
+	if (p < length(first) && substr(first, p, 1) == '{') {
+		const end = findMatchingFlowEnd(first, p);
+		const mapText = end > p ? substr(first, p, end - p + 1) : substr(first, p);
+		return flowMapGet(mapText, 'name');
+	}
+	const keyIndent = blockItemKeyIndent(itemLines, seqIndent);
+	for (let i = 0; i < length(itemLines); i++) {
+		const ln = itemLines[i];
+		if (i > 0 && isBlankOrComment(ln)) continue;
+		let text = '';
+		if (i == 0) {
+			if (p >= length(first)) continue;
+			text = substr(first, keyIndent);
+		} else {
+			if (leadingIndent(ln) != keyIndent) continue;
+			text = substr(ln, keyIndent);
+		}
+		const m = match(text, /^('name'|"name"|name)[ \t]*:(.*)$/);
+		if (m) return decodeYamlScalar(m[2]);
+	}
+	return '';
+}
+
+// Filter the `proxies:` member list inside one block-style policy group.
+// The group item may be a block map or a single inline `{...}` map.
+function filterBlockGroupItem(itemLines, seqIndent) {
+	const first = itemLines[0];
+	let p = seqIndent + 1;
+	while (p < length(first) && (substr(first, p, 1) == ' ' || substr(first, p, 1) == '\t')) p++;
+
+	// Inline map on the dash line: `- {name: G, type: select, proxies: [...]}`
+	if (p < length(first) && substr(first, p, 1) == '{') {
+		const end = findMatchingFlowEnd(first, p);
+		if (end < 0) return itemLines;
+		const out = [ substr(first, 0, p) + filterFlowGroupMap(substr(first, p, end - p + 1)) + substr(first, end + 1) ];
+		for (let i = 1; i < length(itemLines); i++) push(out, itemLines[i]);
+		return out;
+	}
+
+	const keyIndent = blockItemKeyIndent(itemLines, seqIndent);
+	let pIdx = -1;
+	for (let i = 0; i < length(itemLines); i++) {
+		const ln = itemLines[i];
+		if (i > 0 && isBlankOrComment(ln)) continue;
+		let text = '';
+		if (i == 0) {
+			if (p >= length(first)) continue;
+			text = substr(first, keyIndent);
+		} else {
+			if (leadingIndent(ln) != keyIndent) continue;
+			text = substr(ln, keyIndent);
+		}
+		if (match(text, /^('proxies'|"proxies"|proxies)[ \t]*:/)) {
+			pIdx = i;
+			break;
+		}
+	}
+	if (pIdx < 0) return itemLines;
+
+	const pLine = itemLines[pIdx];
+	const colon = index(pLine, ':');
+	if (colon < 0) return itemLines;
+	const prefix = substr(pLine, 0, colon + 1);
+	const valRaw = substr(pLine, colon + 1);
+	const valClean = trim(stripYamlComment(valRaw));
+
+	// Inline flow sequence: `proxies: [a, b]` / `proxies: []`
+	if (substr(valClean, 0, 1) == '[') {
+		const out = [];
+		for (let i = 0; i < pIdx; i++) push(out, itemLines[i]);
+		push(out, `${prefix} ${filterFlowMemberList(valRaw)}`);
+		for (let i = pIdx + 1; i < length(itemLines); i++) push(out, itemLines[i]);
+		return out;
+	}
+
+	// Null/empty value is not a block member list: fall back to inline DIRECT.
+	if (valClean != '' && valClean != '~' && lc(valClean) != 'null') return itemLines;
+
+	// Block sequence directly below `proxies:` (indentless or indented).
+	const regionStart = pIdx + 1;
+	let dashIndent = -1;
+	for (let j = regionStart; j < length(itemLines); j++) {
+		if (isBlankOrComment(itemLines[j])) continue;
+		const ind = leadingIndent(itemLines[j]);
+		if (substr(itemLines[j], ind, 1) == '-' && ind >= keyIndent) dashIndent = ind;
+		break;
+	}
+	if (dashIndent < 0) {
+		const out = [];
+		for (let i = 0; i < pIdx; i++) push(out, itemLines[i]);
+		push(out, `${prefix} [DIRECT]`);
+		for (let i = pIdx + 1; i < length(itemLines); i++) push(out, itemLines[i]);
+		return out;
+	}
+
+	let regionEnd = length(itemLines);
+	for (let j = regionStart; j < length(itemLines); j++) {
+		const ln = itemLines[j];
+		if (isBlankOrComment(ln)) continue;
+		const ind = leadingIndent(ln);
+		const ch = substr(ln, ind, 1);
+		if (ind == dashIndent && ch == '-') continue;
+		if (ind > dashIndent) continue;
+		regionEnd = j;
+		break;
+	}
+
+	const outRegion = [];
+	let curEntry = null;
+	let curKeep = false;
+	let keptCount = 0;
+	for (let j = regionStart; j < regionEnd; j++) {
+		const ln = itemLines[j];
+		const ind = leadingIndent(ln);
+		const isEntry = !isBlankOrComment(ln) && ind == dashIndent && substr(ln, ind, 1) == '-'
+			&& (ind + 1 >= length(ln) || substr(ln, ind + 1, 1) == ' ' || substr(ln, ind + 1, 1) == '\t');
+		if (isEntry) {
+			if (curEntry != null && curKeep) {
+				for (let k = 0; k < length(curEntry); k++) push(outRegion, curEntry[k]);
+				keptCount++;
+			}
+			const entryName = decodeYamlScalar(substr(ln, ind + 1));
+			// A policy group / built-in target is a reference, not a node.
+			curKeep = !(matchesExclude(entryName) && !isProtectedTarget(entryName));
+			curEntry = [ ln ];
+		} else if (curEntry != null) {
+			push(curEntry, ln);
+		} else {
+			push(outRegion, ln);
+		}
+	}
+	if (curEntry != null && curKeep) {
+		for (let k = 0; k < length(curEntry); k++) push(outRegion, curEntry[k]);
+		keptCount++;
+	}
+
+	const out = [];
+	for (let i = 0; i < pIdx; i++) push(out, itemLines[i]);
+	push(out, pLine);
+	if (keptCount == 0) push(out, `${spaces(dashIndent)}- DIRECT`);
+	for (let i = 0; i < length(outRegion); i++) push(out, outRegion[i]);
+	for (let i = regionEnd; i < length(itemLines); i++) push(out, itemLines[i]);
+	return out;
+}
+
+// Split a top-level block sequence section into preamble + per-item line arrays.
+// Returns null when the value is not a block sequence at all.
+function collectBlockSequence(lines, start, end) {
+	let seqIndent = -1;
+	const preamble = [];
+	const items = [];
+	let cur = null;
+	for (let j = start + 1; j < end; j++) {
+		const ln = lines[j];
+		const blank = isBlankOrComment(ln);
+		const ind = blank ? 0 : leadingIndent(ln);
+		if (seqIndent < 0) {
+			if (blank) {
+				push(preamble, ln);
+				continue;
+			}
+			if (substr(ln, ind, 1) != '-') return null;
+			seqIndent = ind;
+		}
+		const isItem = !blank && ind == seqIndent && substr(ln, ind, 1) == '-'
+			&& (ind + 1 >= length(ln) || substr(ln, ind + 1, 1) == ' ' || substr(ln, ind + 1, 1) == '\t');
+		if (isItem) {
+			cur = [ ln ];
+			push(items, cur);
+		} else if (cur != null) {
+			push(cur, ln);
+		} else {
+			push(preamble, ln);
+		}
+	}
+	if (seqIndent < 0) return null;
+	return { indent: seqIndent, preamble: preamble, items: items };
+}
+
+function nextTopLevelKey(lines, start) {
+	let end = start + 1;
+	while (end < length(lines) && !match(lines[end], /^[A-Za-z0-9_-]+[ \t]*:/)) end++;
+	return end;
+}
+
+// Filter top-level `proxies:` (block or inline) and report excluded node names.
+function filterTopLevelProxies(lines, start, km) {
+	const line = lines[start];
+	const inlineRaw = substr(line, length(km[0]));
+	const inlineClean = trim(stripYamlComment(inlineRaw));
+	if (inlineClean != '') {
+		if (substr(inlineClean, 0, 1) == '[')
+			return { next: start + 1, lines: [ 'proxies: ' + filterInlineProxiesValue(inlineRaw) ] };
+		return { next: start + 1, lines: [ line ] };
+	}
+
+	const end = nextTopLevelKey(lines, start);
+	const seq = collectBlockSequence(lines, start, end);
+	if (seq == null) return { next: end, lines: sliceLines(lines, start, end) };
+
+	const kept = [];
+	let keptItems = 0;
+	let removed = 0;
+	for (let i = 0; i < length(seq.items); i++) {
+		const item = seq.items[i];
+		const name = blockItemName(item, seq.indent);
+		if (name != '' && matchesExclude(name)) {
+			removed++;
+			continue;
+		}
+		keptItems++;
+		for (let j = 0; j < length(item); j++) push(kept, item[j]);
+	}
+	if (removed == 0) return { next: end, lines: sliceLines(lines, start, end) };
+	if (keptItems == 0) return { next: end, lines: [ 'proxies: []' ] };
+
+	const out = [ line ];
+	for (let i = 0; i < length(seq.preamble); i++) push(out, seq.preamble[i]);
+	for (let i = 0; i < length(kept); i++) push(out, kept[i]);
+	return { next: end, lines: out };
+}
+
+function sliceLines(lines, from, to) {
+	const out = [];
+	for (let i = from; i < to; i++) push(out, lines[i]);
+	return out;
+}
+
+// Filter top-level `proxy-groups:` (block or inline). Group names, order and
+// all non-member fields stay intact; only excluded member references vanish.
+function filterTopLevelGroups(lines, start, km) {
+	const line = lines[start];
+	const inlineRaw = substr(line, length(km[0]));
+	const inlineClean = trim(stripYamlComment(inlineRaw));
+	if (inlineClean != '') {
+		if (substr(inlineClean, 0, 1) == '[')
+			return { next: start + 1, lines: [ 'proxy-groups: ' + filterInlineGroupsValue(inlineRaw) ] };
+		return { next: start + 1, lines: [ line ] };
+	}
+
+	const end = nextTopLevelKey(lines, start);
+	const seq = collectBlockSequence(lines, start, end);
+	if (seq == null) return { next: end, lines: sliceLines(lines, start, end) };
+
+	const out = [ line ];
+	for (let i = 0; i < length(seq.preamble); i++) push(out, seq.preamble[i]);
+	for (let i = 0; i < length(seq.items); i++) {
+		const filtered = filterBlockGroupItem(seq.items[i], seq.indent);
+		for (let j = 0; j < length(filtered); j++) push(out, filtered[j]);
+	}
+	return { next: end, lines: out };
+}
+
+// The lightweight scan above predates flow-style groups. Index every supported
+// group form with the filtering helpers too, so a keyword that happens to match
+// a policy-group name never removes references to that group.
+for (let gi = 0; gi < length(lines); gi++) {
+	const gm = match(lines[gi], /^proxy-groups[ \t]*:[ \t]*(.*)$/);
+	if (!gm) continue;
+	const gv = trim(stripYamlComment(gm[1]));
+	if (substr(gv, 0, 1) == '[') {
+		const entries = splitFlowTopLevel(flowInner(gv, '[', ']'), ',');
+		for (let j = 0; j < length(entries); j++) {
+			const entry = trim(entries[j]);
+			if (substr(entry, 0, 1) != '{') continue;
+			const gn = flowMapGet(entry, 'name');
+			if (length(gn) > 0) {
+				validTargets[gn] = true;
+				if (firstGroup == '') firstGroup = gn;
+			}
+		}
+	} else if (gv == '') {
+		const gend = nextTopLevelKey(lines, gi);
+		const gseq = collectBlockSequence(lines, gi, gend);
+		if (gseq == null) continue;
+		for (let j = 0; j < length(gseq.items); j++) {
+			const gn = blockItemName(gseq.items[j], gseq.indent);
+			if (length(gn) > 0) {
+				validTargets[gn] = true;
+				if (firstGroup == '') firstGroup = gn;
+			}
+		}
+	}
 }
 
 // Build shunt rules list
@@ -395,6 +1079,15 @@ for (let i = 0; i < length(lines); i++) {
 	if (km) {
 		const k = km[1];
 		inSourceRules = false;
+		if (excludeActive && (k == 'proxies' || k == 'proxy-groups')) {
+			skipping = false;
+			const filtered = k == 'proxies'
+				? filterTopLevelProxies(lines, i, km)
+				: filterTopLevelGroups(lines, i, km);
+			for (let fi = 0; fi < length(filtered.lines); fi++) push(kept, filtered.lines[fi]);
+			i = filtered.next - 1;
+			continue;
+		}
 		if (replaceKeys[k]) {
 			skipping = true;
 			continue;
