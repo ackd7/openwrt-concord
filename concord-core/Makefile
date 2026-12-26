@@ -6,12 +6,14 @@ PKG_RELEASE:=1
 
 CONCORD_TAG:=v0.1.1%2B3
 
-ifeq ($(ARCH),aarch64)
-  PKG_SOURCE:=concord-v$(PKG_VERSION)-aarch64-unknown-linux-musl.tar.gz
-  PKG_HASH:=b719544edbfd738bdb9582b32f2dc68800036606dc4ff15b57f9fc19280966a7
-else ifeq ($(ARCH),x86_64)
+ifeq ($(ARCH),x86_64)
   PKG_SOURCE:=concord-v$(PKG_VERSION)-x86_64-unknown-linux-musl.tar.gz
   PKG_HASH:=1f85177be6808a7234d942f03fffb730a955ac2160d0ca9c3426abd50faae066
+else
+  # Default to aarch64 metadata when ARCH is unset during `feeds update` (DUMP=1);
+  # DEPENDS:=@(aarch64||x86_64) restricts selection/builds to supported targets.
+  PKG_SOURCE:=concord-v$(PKG_VERSION)-aarch64-unknown-linux-musl.tar.gz
+  PKG_HASH:=b719544edbfd738bdb9582b32f2dc68800036606dc4ff15b57f9fc19280966a7
 endif
 
 PKG_SOURCE_URL:=https://github.com/concord-net/concord/releases/download/$(CONCORD_TAG)/

@@ -61,7 +61,12 @@ jobs:
         run: |
           cp feeds.conf.default feeds.conf
           echo "src-link concord $GITHUB_WORKSPACE" >> feeds.conf
-          ./scripts/feeds update base luci concord
+          ./scripts/feeds update base luci concord 2>&1 | tee feed-update.log
+          if grep -q "ERROR: please fix feeds/concord/" feed-update.log; then
+            echo "Feed metadata dump reported errors!" >&2
+            exit 1
+          fi
+          make -C feeds/concord/concord-core DUMP=1 ARCH="" TOPDIR="$PWD" >/dev/null
           ./scripts/feeds list -r concord
           ./scripts/feeds install luci-base
           ./scripts/feeds install -a -p concord
