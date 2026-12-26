@@ -14,6 +14,7 @@ define Package/concord
   CATEGORY:=Network
   TITLE:=Transparent Proxy service powered by Concord (Rust) for OpenWrt/ImmortalWrt 25.12+
   URL:=https://github.com/ackd7/openwrt-concord
+  PKGARCH:=all
   DEPENDS:=+ca-bundle +curl +firewall4 +ip-full +kmod-inet-diag +kmod-nft-socket +kmod-nft-tproxy +kmod-tun +kmod-dummy +libstdcpp +libgcc +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus
 endef
 
