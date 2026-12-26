@@ -110,7 +110,8 @@ fi
 
 echo "[4/4] Refreshing LuCI and rpcd cache..."
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/
-/etc/init.d/rpcd reload 2>/dev/null || /etc/init.d/rpcd restart 2>/dev/null || true
+/etc/init.d/rpcd restart 2>/dev/null || /etc/init.d/rpcd reload 2>/dev/null || true
+sync
 
 rm -rf "$TMPDIR"
 echo "Done! Open LuCI -> Services -> Concord to download the core binary and select a profile."
