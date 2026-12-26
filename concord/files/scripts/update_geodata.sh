@@ -17,14 +17,16 @@ wrap_url() {
 }
 
 update_china_ip() {
-	local v4_url="https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"
-	local v6_url="https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn6.txt"
+	local v4_url="https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt"
+	local v6_url="https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"
+	local v4_cdn="https://testingcf.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china.txt"
+	local v6_cdn="https://testingcf.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china6.txt"
 	local tmp4="/tmp/concord/cn4.txt"
 	local tmp6="/tmp/concord/cn6.txt"
 	local rc=0
 
 	concord_log "GeoData" "Updating China IPv4 nft set..."
-	if curl -fsSL --connect-timeout 15 --max-time 60 -o "$tmp4" "$(wrap_url "$v4_url")"; then
+	if curl -fsSL --connect-timeout 10 --max-time 60 -o "$tmp4" "$(wrap_url "$v4_url")" || curl -fsSL --connect-timeout 10 --max-time 60 -o "$tmp4" "$v4_cdn"; then
 		local cnt4
 		cnt4="$(awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ { n++ } END { print n+0 }' "$tmp4")"
 		if [ "$cnt4" -gt 100 ]; then
@@ -53,7 +55,7 @@ update_china_ip() {
 	fi
 
 	concord_log "GeoData" "Updating China IPv6 nft set..."
-	if curl -fsSL --connect-timeout 15 --max-time 60 -o "$tmp6" "$(wrap_url "$v6_url")"; then
+	if curl -fsSL --connect-timeout 10 --max-time 60 -o "$tmp6" "$(wrap_url "$v6_url")" || curl -fsSL --connect-timeout 10 --max-time 60 -o "$tmp6" "$v6_cdn"; then
 		local cnt6
 		cnt6="$(awk '/^[0-9a-fA-F:]+(\/[0-9]+)?$/ && /:/ { n++ } END { print n+0 }' "$tmp6")"
 		if [ "$cnt6" -gt 50 ]; then

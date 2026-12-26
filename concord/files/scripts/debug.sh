@@ -41,7 +41,7 @@ ip -6 route show table 161 2>/dev/null || true
 
 echo ""
 echo "--- nftables (inet concord) ---"
-nft list table inet concord 2>&1 || echo "(table inet concord not loaded)"
+nft -t list table inet concord 2>&1 || echo "(table inet concord not loaded)"
 
 echo ""
 echo "--- Active Proxy Tables Check ---"
