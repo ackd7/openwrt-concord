@@ -9,7 +9,7 @@ import { shellquote, get_process_rss_kb, read_tail } from '/etc/concord/ucode/in
 
 const PROFILES_DIR = '/etc/concord/profiles';
 const SUBS_DIR = '/etc/concord/subscriptions';
-const RUN_PROFILE = '/tmp/concord/home/config.yaml';
+const RUN_PROFILE = '/var/run/concord/runtime.yaml';
 const PID_FILE = '/var/run/concord/concord.pid';
 const HIJACK_FLAG = '/var/run/concord/hijacked.flag';
 const APP_LOG = '/var/log/concord/app.log';

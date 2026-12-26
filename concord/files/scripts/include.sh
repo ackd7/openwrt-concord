@@ -10,7 +10,7 @@ UCODE_DIR="$HOME_DIR/ucode"
 
 RUN_DIR="/var/run/concord"
 RUN_HOME_DIR="/tmp/concord/home"
-RUN_PROFILE_PATH="$RUN_HOME_DIR/config.yaml"
+RUN_PROFILE_PATH="$RUN_DIR/runtime.yaml"
 PID_FILE_PATH="$RUN_DIR/concord.pid"
 STARTED_FLAG_PATH="$RUN_DIR/started.flag"
 HIJACKED_FLAG_PATH="$RUN_DIR/hijacked.flag"

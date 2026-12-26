@@ -79,11 +79,11 @@ test_profile() {
 		return 1
 	fi
 	if [ ! -f "$RUN_PROFILE_PATH" ]; then
-		echo '{"error":"Runtime config.yaml not generated yet"}'
+		echo '{"error":"Runtime config not generated yet"}'
 		return 1
 	fi
 	LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" \
-		"$bin" -d "$RUN_HOME_DIR" -t -c "$RUN_PROFILE_PATH"
+		"$bin" -t -c "$RUN_PROFILE_PATH" </dev/null
 }
 
 prepare_runtime_profile() {
@@ -156,7 +156,7 @@ start_service() {
 	if [ "$test_prof" = 1 ]; then
 		concord_log "Profile" "Validating profile with concord -t..."
 		local check_out
-		if ! check_out="$(LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" "$bin" -d "$RUN_HOME_DIR" -t -c "$RUN_PROFILE_PATH" 2>&1)"; then
+		if ! check_out="$(LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" "$bin" -t -c "$RUN_PROFILE_PATH" </dev/null 2>&1)"; then
 			concord_log "Profile" "Validation failed: ${check_out}"
 			printf '%s\n' "$check_out" >> "$CORE_LOG_PATH"
 			return 1
@@ -382,7 +382,7 @@ reload_service() {
 		if prepare_runtime_profile "$profile"; then
 			local bin
 			bin="$(concord_resolve_binary)"
-			if [ "$test_prof" != 1 ] || LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" "$bin" -d "$RUN_HOME_DIR" -t -c "$RUN_PROFILE_PATH" >/dev/null 2>&1; then
+			if [ "$test_prof" != 1 ] || LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" "$bin" -t -c "$RUN_PROFILE_PATH" </dev/null >/dev/null 2>&1; then
 				kill -HUP "$(cat "$PID_FILE_PATH")" 2>/dev/null || true
 				# Refresh nftables rules in case routing options changed
 				if [ -f "$HIJACKED_FLAG_PATH" ]; then

@@ -50,7 +50,7 @@ nft list tables 2>/dev/null || true
 echo ""
 echo "--- Profile Validation (concord -t) ---"
 if [ -x "$BIN" ] && [ -f "$RUN_PROFILE_PATH" ]; then
-	"$BIN" -d "$RUN_HOME_DIR" -t -c "$RUN_PROFILE_PATH" 2>&1 || true
+	"$BIN" -t -c "$RUN_PROFILE_PATH" </dev/null 2>&1 || true
 else
 	echo "Skipped (binary or runtime config missing)"
 fi
