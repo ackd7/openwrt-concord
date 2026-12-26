@@ -32,7 +32,7 @@ define Package/concord-core
   CATEGORY:=Network
   TITLE:=Concord Rust proxy core prebuilt binary (optional, for large flash devices)
   URL:=https://github.com/concord-net/concord
-  DEPENDS:=@(aarch64||x86_64) +libstdcpp +libgcc
+  DEPENDS:=@(aarch64||x86_64) +ca-bundle +libstdcpp +libgcc
 endef
 
 define Package/concord-core/description

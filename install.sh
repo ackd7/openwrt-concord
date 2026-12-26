@@ -36,12 +36,19 @@ MISSING=""
 for cmd in curl nft ip ucode utpl; do
 	command -v "$cmd" >/dev/null 2>&1 || MISSING="$MISSING $cmd"
 done
+if command -v ip >/dev/null 2>&1 && ! ip -V 2>&1 | grep -qi iproute2; then
+	MISSING="$MISSING ip-full"
+fi
+[ -f /usr/lib/rpcd/ucode.so ] || MISSING="$MISSING rpcd-mod-ucode"
+for mod in fs uci ubus digest; do
+	[ -f "/usr/lib/ucode/${mod}.so" ] || MISSING="$MISSING ucode-mod-${mod}"
+done
 if [ -n "$MISSING" ]; then
-	echo "Missing required tools:$MISSING" >&2
+	echo "Missing required tools/modules:$MISSING" >&2
 	if command -v apk >/dev/null 2>&1; then
-		echo "Install with: apk add curl ca-bundle nftables-json ip-full libstdcpp6 libgcc1 ucode ucode-mod-digest ucode-mod-fs ucode-mod-uci ucode-mod-ubus kmod-inet-diag kmod-nft-fib kmod-nft-nat kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-dummy" >&2
+		echo "Install with: apk add curl ca-bundle nftables-json ip-full libstdcpp6 libgcc1 rpcd-mod-ucode ucode ucode-mod-digest ucode-mod-fs ucode-mod-uci ucode-mod-ubus kmod-inet-diag kmod-nft-fib kmod-nft-nat kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-dummy" >&2
 	else
-		echo "Install with: opkg install curl ca-bundle nftables-json ip-full libstdcpp6 libgcc1 ucode ucode-mod-digest kmod-inet-diag kmod-nft-fib kmod-nft-nat kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-dummy" >&2
+		echo "Install with: opkg install curl ca-bundle nftables-json ip-full libstdcpp6 libgcc1 rpcd-mod-ucode ucode ucode-mod-digest ucode-mod-fs ucode-mod-uci ucode-mod-ubus kmod-inet-diag kmod-nft-fib kmod-nft-nat kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-dummy" >&2
 	fi
 	exit 1
 fi
