@@ -562,9 +562,16 @@ if (overwrite_dns) {
 		}
 	}
 	if (length(dns_fallback) > 0) {
+		const candFb = resolveTarget(route_default) || (firstGroup != '' ? firstGroup : '');
+		const fbGroup = (length(candFb) > 0 && candFb != 'DIRECT' && candFb != 'REJECT' && candFb != 'PASS' && !match(candFb, /[ \t#]/)) ? candFb : '';
 		push(hdr, '  fallback:');
 		for (let fb in dns_fallback) {
-			push(hdr, `    - ${yaml_quote(fb)}`);
+			let entry = trim(fb);
+			if (length(entry) == 0) continue;
+			if (length(fbGroup) > 0 && index(entry, '#') < 0 && match(entry, /^(https|tls|quic):\/\//i)) {
+				entry = `${entry}#${fbGroup}`;
+			}
+			push(hdr, `    - ${yaml_quote(entry)}`);
 		}
 		if (dns_fallback_filter) {
 			push(hdr, '  fallback-filter:');

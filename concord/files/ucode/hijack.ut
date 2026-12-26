@@ -420,7 +420,7 @@ table inet concord {
 		type nat hook output priority filter; policy accept;
 		meta mark == {{ routing_mark_hex }} return
 		{% if (length(dns_nfproto) > 0): %}
-		meta nfproto @dns_nfproto meta l4proto { tcp, udp } th dport 53 counter redirect to :{{ dns_port }}
+		fib daddr type local meta nfproto @dns_nfproto meta l4proto { tcp, udp } th dport 53 counter redirect to :{{ dns_port }}
 		{% endif %}
 		{% if (fake_ip_ping_hijack && ipv4_proxy && length(fake_ip_range) > 0): %}
 		icmp type echo-request ip daddr {{ fake_ip_range }} counter redirect

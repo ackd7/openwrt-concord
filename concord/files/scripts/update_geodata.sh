@@ -89,6 +89,7 @@ update_geodata() {
 	local rc=0
 	mkdir -p "$target_dir"
 	local base="https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download"
+	local cdn_base="https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release"
 	for f in country.mmdb geosite.dat; do
 		local dst
 		case "$f" in
@@ -96,8 +97,11 @@ update_geodata() {
 			geosite.dat) dst="$target_dir/GeoSite.dat" ;;
 		esac
 		concord_log "GeoData" "Downloading $f..."
-		if curl -fsSL --connect-timeout 15 --max-time 120 -o "${dst}.new" "$(wrap_url "${base}/${f}")" && [ -s "${dst}.new" ]; then
+		if curl -fsSL --connect-timeout 10 --max-time 90 -o "${dst}.new" "$(wrap_url "${base}/${f}")" && [ -s "${dst}.new" ]; then
 			mv -f "${dst}.new" "$dst"
+		elif curl -fsSL --connect-timeout 10 --max-time 90 -o "${dst}.new" "${cdn_base}/${f}" && [ -s "${dst}.new" ]; then
+			mv -f "${dst}.new" "$dst"
+			concord_log "GeoData" "Downloaded $f via jsDelivr fallback."
 		else
 			rm -f "${dst}.new"
 			concord_log "GeoData" "Failed to download $f."
