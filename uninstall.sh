@@ -11,6 +11,11 @@ fi
 
 nft delete table inet concord 2>/dev/null || true
 
+if [ -f /etc/crontabs/root ] && grep -q "#concord-cron" /etc/crontabs/root; then
+	sed -i '/#concord-cron/d' /etc/crontabs/root 2>/dev/null || true
+	/etc/init.d/cron reload 2>/dev/null || true
+fi
+
 uci -q batch <<-EOF >/dev/null || true
 	del firewall.concord
 	commit firewall

@@ -385,6 +385,10 @@ if (overwrite_dns) {
 	replaceKeys['dns'] = true;
 }
 
+if (mitm_enable) {
+	replaceKeys['mitm'] = true;
+}
+
 const overrideAllRules = shunt_enabled && shunt_apply_mode == 'override';
 if (overrideAllRules) {
 	replaceKeys['rules'] = true;

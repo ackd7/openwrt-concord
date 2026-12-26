@@ -77,6 +77,10 @@ if [ -z "$${IPKG_INSTROOT}" ]; then
 		del firewall.concord
 		commit firewall
 	EOF
+	if [ -f /etc/crontabs/root ] && grep -q "#concord-cron" /etc/crontabs/root; then
+		sed -i '/#concord-cron/d' /etc/crontabs/root 2>/dev/null || true
+		/etc/init.d/cron reload 2>/dev/null || true
+	fi
 	nft delete table inet concord 2>/dev/null || true
 fi
 endef

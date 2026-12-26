@@ -176,7 +176,7 @@ const methods = {
 		args: { action: 'restart' },
 		call: function(req) {
 			const act = req.args?.action;
-			if (index(['start', 'stop', 'restart', 'reload'], act) < 0) {
+			if (index(['start', 'stop', 'restart', 'reload', 'sync_cron'], act) < 0) {
 				return { ok: false, error: 'invalid action' };
 			}
 			const rc = system(['/etc/init.d/concord', act]);

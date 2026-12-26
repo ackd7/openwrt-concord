@@ -789,6 +789,7 @@ return view.extend({
 			refs.connSummary.innerHTML = '';
 			refs.connTbody.innerHTML = '';
 			if (!state.status.running) {
+				refs.connTableWrap.hidden = true;
 				refs.connStateWrap.appendChild(el('div', { className: 'cd-state-box' }, [
 					el('h3', { className: 'cd-state-title', textContent: 'Concord 核心尚未运行' }),
 					el('p', { className: 'cd-state-desc', textContent: '启动核心后，这里可实时查看活跃连接、命中规则与出站链路，并支持一键断开单条或全部连接。' })
@@ -796,16 +797,19 @@ return view.extend({
 				return;
 			}
 			if (state.connectionsLoading && !state.connections) {
+				refs.connTableWrap.hidden = true;
 				refs.connStateWrap.appendChild(el('div', { className: 'cd-skel' }));
 				return;
 			}
 			if (state.connectionsError) {
+				refs.connTableWrap.hidden = true;
 				refs.connStateWrap.appendChild(el('div', { className: 'cd-state-box' }, [
 					el('h3', { className: 'cd-state-title', textContent: '无法读取实时连接' }),
 					el('p', { className: 'cd-state-desc', textContent: state.connectionsError })
 				]));
 				return;
 			}
+			refs.connTableWrap.hidden = false;
 			const data = state.connections || {};
 			const list = Array.isArray(data.connections) ? data.connections : [];
 			refs.connSummary.appendChild(el('span', { className: 'cd-badge cd-badge-active', textContent: '活跃连接：' + list.length }));
@@ -926,7 +930,7 @@ return view.extend({
 		]));
 		refs.connSection.appendChild(refs.connSummary);
 		refs.connSection.appendChild(refs.connStateWrap);
-		refs.connSection.appendChild(el('div', { className: 'cd-table-wrap' }, [
+		refs.connTableWrap = el('div', { className: 'cd-table-wrap', hidden: true }, [
 			el('table', { className: 'cd-table' }, [
 				el('thead', null, [
 					el('tr', null, [
@@ -940,7 +944,8 @@ return view.extend({
 				]),
 				refs.connTbody
 			])
-		]));
+		]);
+		refs.connSection.appendChild(refs.connTableWrap);
 
 		panels.proxies = el('div', { className: 'cd-panel' + (state.tab === 'proxies' ? ' is-active' : '') }, [
 			el('section', { className: 'cd-card cd-card-stack' }, [
@@ -1715,11 +1720,15 @@ return view.extend({
 								textContent: '保存定时计划',
 								onClick: async () => {
 									const expr = subCronInput.value.trim() || '30 3 * * *';
+									if (!/^[0-9*,/-]+(\s+[0-9*,/-]+){4}$/.test(expr)) {
+										showToast('Cron 格式无效，请输入标准 5 段表达式（例如：30 3 * * *）');
+										return;
+									}
 									uci.set('concord', 'config', 'sub_auto_update_cron', expr);
 									await uci.save();
 									await uci.apply();
-									if (state.status.running) await api.serviceAction('reload');
-									showToast('订阅自动更新 Cron 已保存：' + expr);
+									await api.serviceAction('sync_cron');
+									showToast('订阅自动更新 Cron 已保存并同步：' + expr);
 								}
 							})
 						])
@@ -2013,7 +2022,11 @@ return view.extend({
 			uci.set('concord', 'core', 'log_level', draft.log_level);
 			uci.set('concord', 'core', 'tcp_concurrent', draft.tcp_concurrent ? '1' : '0');
 			uci.set('concord', 'core', 'unified_delay', draft.unified_delay ? '1' : '0');
-			uci.set('concord', 'core', 'memory_limit_mb', String(Math.max(0, parseInt(draft.memory_limit_mb, 10) || 0)));
+			let memVal = Math.max(0, parseInt(draft.memory_limit_mb, 10) || 0);
+			if (memVal > 0 && memVal < 32) memVal = 32;
+			draft.memory_limit_mb = String(memVal);
+			memoryLimitRow.input.value = draft.memory_limit_mb;
+			uci.set('concord', 'core', 'memory_limit_mb', draft.memory_limit_mb);
 			uci.set('concord', 'core', 'api_lan_access', draft.api_lan_access ? '1' : '0');
 			uci.set('concord', 'core', 'jemalloc_low_rss', draft.jemalloc_low_rss ? '1' : '0');
 			uci.set('concord', 'core', 'mitm_enable', draft.mitm_enable ? '1' : '0');

@@ -26,6 +26,14 @@ is_safe_core_path() {
 	printf '%s\n' "$1" | grep -Eq '^/[A-Za-z0-9._/-]+$'
 }
 
+is_valid_cron_expr() {
+	case "$1" in
+		""|*"
+"*) return 1 ;;
+	esac
+	printf '%s\n' "$1" | grep -Eq '^[0-9*,/-]+[[:space:]]+[0-9*,/-]+[[:space:]]+[0-9*,/-]+[[:space:]]+[0-9*,/-]+[[:space:]]+[0-9*,/-]+$'
+}
+
 hijack_state_signature() {
 	local proxy_enabled tcp_mode udp_mode core_only tun_device lan_acl_mode ipv4_proxy ipv6_proxy dns_mode fake_ip6_range routing_mark
 	local tproxy_fw_mark tproxy_fw_mask tun_fw_mark tun_fw_mask tproxy_rule_pref tun_rule_pref tproxy_route_table tun_route_table dummy_device
@@ -83,10 +91,9 @@ update_subscription() {
 	[ -z "$section" ] && return 1
 	concord_prepare_dirs
 	config_load concord
-	local url ua mirror dst tmp
+	local url ua dst tmp
 	config_get url "$section" "url" ""
 	config_get ua "$section" "user_agent" "clash.meta"
-	config_get mirror "config" "core_mirror" ""
 	if [ -z "$url" ]; then
 		concord_log "Subscription" "Section '${section}' has empty URL."
 		return 1
@@ -116,24 +123,27 @@ update_subscription() {
 update_auto_subscriptions() {
 	concord_prepare_dirs
 	config_load concord
-	local active updated_active=0
+	local active auto_secs="" updated_active=0 sec
 	config_get active "config" "profile" ""
 
-	_upd_cb() {
-		local sec="$1"
+	# Collect section IDs first so update_subscription's config_load never mutates active iteration state
+	_collect_auto_sub() {
+		local s="$1"
 		local auto_u
-		config_get_bool auto_u "$sec" "auto_update" 0
-		if [ "$auto_u" = 1 ]; then
-			if update_subscription "$sec"; then
-				[ "$active" = "subscription:${sec}" ] && updated_active=1
-			fi
-		fi
+		config_get_bool auto_u "$s" "auto_update" 0
+		[ "$auto_u" = 1 ] && auto_secs="${auto_secs} ${s}"
 	}
-	config_foreach _upd_cb subscription
+	config_foreach _collect_auto_sub subscription
 
-	if [ "$updated_active" = 1 ]; then
+	for sec in $auto_secs; do
+		if update_subscription "$sec"; then
+			[ "$active" = "subscription:${sec}" ] && updated_active=1
+		fi
+	done
+
+	if [ "$updated_active" = 1 ] && [ -f "$PID_FILE_PATH" ] && kill -0 "$(cat "$PID_FILE_PATH" 2>/dev/null)" 2>/dev/null; then
 		concord_log "Subscription" "Active subscription updated; reloading Concord..."
-		reload_service
+		/etc/init.d/concord reload
 	fi
 }
 
@@ -155,14 +165,22 @@ sync_cron() {
 	}
 	config_foreach _check_auto_sub subscription
 	if [ "$sched_restart" = 1 ] && [ -n "$sched_cron" ]; then
-		[ -s /etc/crontabs/root ] && [ -n "$(tail -c 1 /etc/crontabs/root 2>/dev/null | tr -d '\n')" ] && echo '' >> /etc/crontabs/root
-		echo "${sched_cron} /etc/init.d/concord restart #concord-cron" >> /etc/crontabs/root
-		cron_changed=1
+		if is_valid_cron_expr "$sched_cron"; then
+			[ -s /etc/crontabs/root ] && [ -n "$(tail -c 1 /etc/crontabs/root 2>/dev/null | tr -d '\n')" ] && echo '' >> /etc/crontabs/root
+			echo "${sched_cron} /etc/init.d/concord restart #concord-cron" >> /etc/crontabs/root
+			cron_changed=1
+		else
+			concord_log "Cron" "Ignoring invalid scheduled_restart_cron expression."
+		fi
 	fi
 	if [ "$has_auto_sub" = 1 ] && [ -n "$sub_cron" ]; then
-		[ -s /etc/crontabs/root ] && [ -n "$(tail -c 1 /etc/crontabs/root 2>/dev/null | tr -d '\n')" ] && echo '' >> /etc/crontabs/root
-		echo "${sub_cron} /etc/init.d/concord update_auto_subscriptions #concord-cron" >> /etc/crontabs/root
-		cron_changed=1
+		if is_valid_cron_expr "$sub_cron"; then
+			[ -s /etc/crontabs/root ] && [ -n "$(tail -c 1 /etc/crontabs/root 2>/dev/null | tr -d '\n')" ] && echo '' >> /etc/crontabs/root
+			echo "${sub_cron} /etc/init.d/concord update_auto_subscriptions #concord-cron" >> /etc/crontabs/root
+			cron_changed=1
+		else
+			concord_log "Cron" "Ignoring invalid sub_auto_update_cron expression."
+		fi
 	fi
 	if [ "$cron_changed" = 1 ]; then
 		/etc/init.d/cron reload 2>/dev/null || true
@@ -298,7 +316,13 @@ start_service() {
 	local jemalloc_low_rss mem_limit_mb mem_args=""
 	config_get_bool jemalloc_low_rss "core" "jemalloc_low_rss" 1
 	config_get mem_limit_mb "core" "memory_limit_mb" "192"
-	if [ -n "$mem_limit_mb" ] && [ "$mem_limit_mb" -ge 32 ] 2>/dev/null; then
+	case "$mem_limit_mb" in
+		''|*[!0-9]*) mem_limit_mb=0 ;;
+	esac
+	if [ "$mem_limit_mb" -gt 0 ] && [ "$mem_limit_mb" -lt 32 ]; then
+		mem_limit_mb=32
+	fi
+	if [ "$mem_limit_mb" -ge 32 ]; then
 		mem_args="--memory-watchdog --memory-limit $((mem_limit_mb * 1048576))"
 	fi
 
