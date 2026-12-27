@@ -8,17 +8,19 @@
 import { readfile, writefile, access } from 'fs';
 import { cursor } from 'uci';
 import { uci_bool, uci_int, uci_array, yaml_quote } from '/etc/concord/ucode/include.uc';
+import { build_pool_yaml_sections } from '/etc/concord/ucode/pool.uc';
 
 const srcPath = ARGV[0];
 const dstPath = ARGV[1];
 
 if (!srcPath || !dstPath) {
-	warn("Usage: mixin.uc <src.yaml> <dst.yaml>\n");
+	warn("Usage: mixin.uc <src.yaml|--pool> <dst.yaml>\n");
 	exit(1);
 }
 
-const raw = readfile(srcPath);
-if (raw == null) {
+const isPoolMode = (srcPath == '--pool');
+const raw = isPoolMode ? '' : readfile(srcPath);
+if (!isPoolMode && raw == null) {
 	warn(`Cannot read profile: ${srcPath}\n`);
 	exit(1);
 }
@@ -29,7 +31,7 @@ uci.load('concord');
 const core_only = uci_bool(uci.get('concord', 'config', 'core_only'), false);
 const mixin_enabled = uci_bool(uci.get('concord', 'mixin', 'enabled'), true);
 
-if (!mixin_enabled) {
+if (!isPoolMode && !mixin_enabled) {
 	writefile(dstPath, raw);
 	exit(0);
 }
@@ -98,10 +100,18 @@ const use_redirect = !core_only && proxy_enabled && tcp_mode == 'redirect';
 const use_tproxy = !core_only && proxy_enabled && (tcp_mode == 'tproxy' || udp_mode == 'tproxy');
 const use_tun = !core_only && proxy_enabled && (tcp_mode == 'tun' || udp_mode == 'tun');
 
-// Extract proxy-groups defined in the source YAML so we never emit a rule targeting a non-existent group
-const lines = split(replace(raw, /\r\n/g, '\n'), '\n');
+// Extract proxy-groups defined in the source YAML (or custom pool groups in --pool mode)
+// so we never emit a rule targeting a non-existent group
+const poolResult = isPoolMode ? build_pool_yaml_sections(uci) : null;
+const lines = isPoolMode ? [] : split(replace(raw, /\r\n/g, '\n'), '\n');
 const validTargets = { 'DIRECT': true, 'REJECT': true, 'PASS': true };
 let firstGroup = '';
+if (isPoolMode && poolResult) {
+	for (let gi = 0; gi < length(poolResult.group_names); gi++) {
+		validTargets[poolResult.group_names[gi]] = true;
+	}
+	firstGroup = poolResult.first_group || '';
+}
 let inGroups = false;
 for (let i = 0; i < length(lines); i++) {
 	const ln = lines[i];
@@ -996,7 +1006,7 @@ if (shunt_enabled) {
 
 	const tCn = resolveTarget(route_cn);
 	if (tCn) {
-		if (shunt_apply_mode == 'override') {
+		if (isPoolMode || shunt_apply_mode == 'override') {
 			addGeneratedRule(generatedTail, `GEOSITE,cn,${tCn}`);
 			addGeneratedRule(generatedTail, `GEOIP,private,${tCn},no-resolve`);
 			addGeneratedRule(generatedTail, `GEOIP,CN,${tCn},no-resolve`);
@@ -1007,14 +1017,20 @@ if (shunt_enabled) {
 		}
 	}
 
-	if (shunt_apply_mode == 'override') {
+	if (isPoolMode || shunt_apply_mode == 'override') {
 		const tDef = resolveTarget(route_default) || (firstGroup != '' ? firstGroup : 'DIRECT');
 		addGeneratedRule(generatedTail, `MATCH,${tDef}`);
 	}
+} else if (isPoolMode) {
+	const tDef = firstGroup != '' ? firstGroup : 'DIRECT';
+	addGeneratedRule(generatedTail, `MATCH,${tDef}`);
 }
 
 // Parse optional custom_mixin rules-prepend from /etc/concord/mixin.yaml
+// Remap any target missing from validTargets to default fallback group so
+// switching between profile/pool modes never breaks concord -t validation.
 const mixinPrepend = [];
+const mixinFallbackTarget = resolveTarget(route_default) || (firstGroup != '' ? firstGroup : 'DIRECT');
 if (custom_mixin && access('/etc/concord/mixin.yaml', 'r')) {
 	const mraw = readfile('/etc/concord/mixin.yaml') || '';
 	let inPrepend = false;
@@ -1027,7 +1043,22 @@ if (custom_mixin && access('/etc/concord/mixin.yaml', 'r')) {
 		if (inPrepend) {
 			const m = match(clean, /^[ \t]*-[ \t]+(.+)$/);
 			if (m) {
-				push(mixinPrepend, trim(m[1]));
+				const rawRule = trim(m[1]);
+				const parts = split(rawRule, ',');
+				if (length(parts) >= 2) {
+					const rtype = uc(trim(parts[0]));
+					const tIdx = (rtype == 'MATCH') ? 1 : (length(parts) >= 3 ? 2 : -1);
+					if (tIdx >= 0) {
+						const tgt = trim(parts[tIdx]);
+						if (length(tgt) > 0 && !validTargets[tgt] && tgt != 'REJECT-DROP') {
+							warn(`[concord] warning: mixin.yaml target "${tgt}" not found; remapped to "${mixinFallbackTarget}"\n`);
+							parts[tIdx] = mixinFallbackTarget;
+						}
+					}
+					push(mixinPrepend, join(',', parts));
+				} else {
+					push(mixinPrepend, rawRule);
+				}
 			} else if (match(clean, /^[a-zA-Z0-9_-]+:/)) {
 				inPrepend = false;
 			}
@@ -1063,12 +1094,15 @@ if (mitm_enable) {
 	replaceKeys['mitm'] = true;
 }
 
-const overrideAllRules = shunt_enabled && shunt_apply_mode == 'override';
+const overrideAllRules = isPoolMode || (shunt_enabled && shunt_apply_mode == 'override');
 if (overrideAllRules) {
 	replaceKeys['rules'] = true;
 }
 
 const kept = [];
+if (isPoolMode && poolResult) {
+	for (let pi = 0; pi < length(poolResult.lines); pi++) push(kept, poolResult.lines[pi]);
+}
 let skipping = false;
 let insertedRules = false;
 let inSourceRules = false;

@@ -1,0 +1,803 @@
+// Shared pure-ucode node pool extractor & custom policy-group synthesizer
+// Used by both /etc/concord/ucode/mixin.uc and /usr/share/rpcd/ucode/luci.concord
+
+'use strict';
+
+import { access, readfile, stat } from 'fs';
+import { uci_bool, uci_int, uci_array, yaml_quote } from '/etc/concord/ucode/include.uc';
+
+const SUBS_DIR = '/etc/concord/subscriptions';
+const PROFILES_DIR = '/etc/concord/profiles';
+
+function spaces(n) {
+	let out = '';
+	for (let i = 0; i < n; i++) out += ' ';
+	return out;
+}
+
+function leadingIndent(line) {
+	let n = 0;
+	while (n < length(line)) {
+		const ch = substr(line, n, 1);
+		if (ch != ' ' && ch != '\t') break;
+		n++;
+	}
+	return n;
+}
+
+function isBlankOrComment(line) {
+	const t = trim(line ?? '');
+	return t == '' || substr(t, 0, 1) == '#';
+}
+
+function stripYamlComment(s) {
+	const str = '' + (s ?? '');
+	let quote = '';
+	let out = '';
+	for (let i = 0; i < length(str); i++) {
+		const ch = substr(str, i, 1);
+		if (quote != '') {
+			out += ch;
+			if (quote == "'") {
+				if (ch == "'") {
+					if (substr(str, i + 1, 1) == "'") {
+						out += "'";
+						i++;
+					} else {
+						quote = '';
+					}
+				}
+			} else if (ch == '\\') {
+				if (i + 1 < length(str)) {
+					out += substr(str, i + 1, 1);
+					i++;
+				}
+			} else if (ch == '"') {
+				quote = '';
+			}
+			continue;
+		}
+		if (ch == "'" || ch == '"') {
+			quote = ch;
+			out += ch;
+			continue;
+		}
+		if (ch == '#' && (i == 0 || substr(str, i - 1, 1) == ' ' || substr(str, i - 1, 1) == '\t')) break;
+		out += ch;
+	}
+	return out;
+}
+
+function hexNibble(ch) {
+	if (ch >= '0' && ch <= '9') return ord(ch) - ord('0');
+	if (ch >= 'a' && ch <= 'f') return ord(ch) - ord('a') + 10;
+	if (ch >= 'A' && ch <= 'F') return ord(ch) - ord('A') + 10;
+	return -1;
+}
+
+function hexValue(str, start, digits) {
+	if (start + digits > length(str)) return -1;
+	let v = 0;
+	for (let i = 0; i < digits; i++) {
+		const n = hexNibble(substr(str, start + i, 1));
+		if (n < 0) return -1;
+		v = v * 16 + n;
+	}
+	return v;
+}
+
+function decodeYamlScalar(raw) {
+	const s = trim(stripYamlComment('' + (raw ?? '')));
+	if (length(s) == 0) return '';
+	const q = substr(s, 0, 1);
+	if (q == "'") {
+		let out = '';
+		for (let i = 1; i < length(s); i++) {
+			const ch = substr(s, i, 1);
+			if (ch == "'") {
+				if (substr(s, i + 1, 1) == "'") {
+					out += "'";
+					i++;
+					continue;
+				}
+				break;
+			}
+			out += ch;
+		}
+		return out;
+	}
+	if (q == '"') {
+		let out = '';
+		for (let i = 1; i < length(s); i++) {
+			const ch = substr(s, i, 1);
+			if (ch == '"') break;
+			if (ch != '\\' || i + 1 >= length(s)) {
+				out += ch;
+				continue;
+			}
+			const e = substr(s, i + 1, 1);
+			i++;
+			if (e == 'n') out += '\n';
+			else if (e == 'r') out += '\r';
+			else if (e == 't') out += '\t';
+			else if (e == 'b') out += '\b';
+			else if (e == 'f') out += '\f';
+			else if (e == '0') out += chr(0);
+			else if (e == 'x') {
+				const v = hexValue(s, i + 1, 2);
+				if (v >= 0) { out += chr(v); i += 2; } else { out += 'x'; }
+			} else if (e == 'u') {
+				let v = hexValue(s, i + 1, 4);
+				if (v >= 0) {
+					i += 4;
+					if (v >= 0xD800 && v <= 0xDBFF && substr(s, i + 1, 2) == '\\u') {
+						const lo = hexValue(s, i + 3, 4);
+						if (lo >= 0xDC00 && lo <= 0xDFFF) {
+							v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+							i += 6;
+						}
+					}
+					out += chr(v);
+				} else {
+					out += 'u';
+				}
+			} else {
+				out += e;
+			}
+		}
+		return out;
+	}
+	return s;
+}
+
+function splitFlowTopLevel(text, sep) {
+	const out = [];
+	let cur = '';
+	let quote = '';
+	let depth = 0;
+	for (let i = 0; i < length(text); i++) {
+		const ch = substr(text, i, 1);
+		if (quote != '') {
+			cur += ch;
+			if (quote == "'") {
+				if (ch == "'") {
+					if (substr(text, i + 1, 1) == "'") { cur += "'"; i++; }
+					else quote = '';
+				}
+			} else if (ch == '\\') {
+				if (i + 1 < length(text)) { cur += substr(text, i + 1, 1); i++; }
+			} else if (ch == '"') {
+				quote = '';
+			}
+			continue;
+		}
+		if (ch == "'" || ch == '"') { quote = ch; cur += ch; continue; }
+		if (ch == '[' || ch == '{' || ch == '(') { depth++; cur += ch; continue; }
+		if (ch == ']' || ch == '}' || ch == ')') { if (depth > 0) depth--; cur += ch; continue; }
+		if (ch == sep && depth == 0) {
+			if (length(trim(cur)) > 0) push(out, trim(cur));
+			cur = '';
+			continue;
+		}
+		cur += ch;
+	}
+	if (length(trim(cur)) > 0) push(out, trim(cur));
+	return out;
+}
+
+function flowInner(text, open, close) {
+	const t = trim(text);
+	if (length(t) >= 2 && substr(t, 0, 1) == open && substr(t, -1) == close)
+		return substr(t, 1, length(t) - 2);
+	return t;
+}
+
+function findFlowColon(text) {
+	let quote = '';
+	let depth = 0;
+	for (let i = 0; i < length(text); i++) {
+		const ch = substr(text, i, 1);
+		if (quote != '') {
+			if (quote == "'") {
+				if (ch == "'") {
+					if (substr(text, i + 1, 1) == "'") i++;
+					else quote = '';
+				}
+			} else if (ch == '\\') {
+				i++;
+			} else if (ch == '"') {
+				quote = '';
+			}
+			continue;
+		}
+		if (ch == "'" || ch == '"') { quote = ch; continue; }
+		if (ch == '[' || ch == '{' || ch == '(') { depth++; continue; }
+		if (ch == ']' || ch == '}' || ch == ')') { if (depth > 0) depth--; continue; }
+		if (ch == ':' && depth == 0) return i;
+	}
+	return -1;
+}
+
+function findMatchingFlowEnd(text, openPos) {
+	const open = substr(text, openPos, 1);
+	const close = open == '{' ? '}' : ']';
+	let quote = '';
+	let depth = 0;
+	for (let i = openPos; i < length(text); i++) {
+		const ch = substr(text, i, 1);
+		if (quote != '') {
+			if (quote == "'") {
+				if (ch == "'") {
+					if (substr(text, i + 1, 1) == "'") i++;
+					else quote = '';
+				}
+			} else if (ch == '\\') {
+				i++;
+			} else if (ch == '"') {
+				quote = '';
+			}
+			continue;
+		}
+		if (ch == "'" || ch == '"') { quote = ch; continue; }
+		if (ch == open) depth++;
+		else if (ch == close) {
+			depth--;
+			if (depth == 0) return i;
+		}
+	}
+	return -1;
+}
+
+function flowMapFields(text) {
+	const inner = flowInner(trim(stripYamlComment(text)), '{', '}');
+	const pairs = splitFlowTopLevel(inner, ',');
+	const meta = { name: '', type: '', server: '', port: '' };
+	for (let i = 0; i < length(pairs); i++) {
+		const pos = findFlowColon(pairs[i]);
+		if (pos < 0) continue;
+		const key = decodeYamlScalar(substr(pairs[i], 0, pos));
+		if (key == 'name' || key == 'type' || key == 'server' || key == 'port') {
+			meta[key] = decodeYamlScalar(substr(pairs[i], pos + 1));
+		}
+	}
+	return meta;
+}
+
+function rewriteFlowMapName(text, newName) {
+	const inner = flowInner(trim(stripYamlComment(text)), '{', '}');
+	const pairs = splitFlowTopLevel(inner, ',');
+	const outPairs = [];
+	let replaced = false;
+	for (let i = 0; i < length(pairs); i++) {
+		const pair = trim(pairs[i]);
+		const pos = findFlowColon(pair);
+		if (pos < 0) {
+			push(outPairs, pair);
+			continue;
+		}
+		const keyRaw = trim(substr(pair, 0, pos));
+		const key = decodeYamlScalar(keyRaw);
+		if (key == 'name' && !replaced) {
+			push(outPairs, `name: ${yaml_quote(newName)}`);
+			replaced = true;
+		} else {
+			push(outPairs, pair);
+		}
+	}
+	if (!replaced) unshift(outPairs, `name: ${yaml_quote(newName)}`);
+	return '{' + join(', ', outPairs) + '}';
+}
+
+function blockItemKeyIndent(itemLines, seqIndent) {
+	const first = itemLines[0];
+	let p = seqIndent + 1;
+	while (p < length(first) && (substr(first, p, 1) == ' ' || substr(first, p, 1) == '\t')) p++;
+	if (p < length(first) && substr(first, p, 1) != '#') return p;
+	for (let i = 1; i < length(itemLines); i++) {
+		if (isBlankOrComment(itemLines[i])) continue;
+		return leadingIndent(itemLines[i]);
+	}
+	return p;
+}
+
+function blockItemFields(itemLines, seqIndent) {
+	const first = itemLines[0];
+	let p = seqIndent + 1;
+	while (p < length(first) && (substr(first, p, 1) == ' ' || substr(first, p, 1) == '\t')) p++;
+	if (p < length(first) && substr(first, p, 1) == '{') {
+		const end = findMatchingFlowEnd(first, p);
+		const mapText = end > p ? substr(first, p, end - p + 1) : substr(first, p);
+		return { flow: true, start: p, end: end, meta: flowMapFields(mapText) };
+	}
+	const keyIndent = blockItemKeyIndent(itemLines, seqIndent);
+	const meta = { name: '', type: '', server: '', port: '' };
+	let nameIdx = -1;
+	for (let i = 0; i < length(itemLines); i++) {
+		const ln = itemLines[i];
+		if (i > 0 && isBlankOrComment(ln)) continue;
+		let text = '';
+		if (i == 0) {
+			if (p >= length(first)) continue;
+			text = substr(first, keyIndent);
+		} else {
+			if (leadingIndent(ln) != keyIndent) continue;
+			text = substr(ln, keyIndent);
+		}
+		const m = match(text, /^('name'|"name"|name|'type'|"type"|type|'server'|"server"|server|'port'|"port"|port)[ \t]*:(.*)$/);
+		if (!m) continue;
+		const key = decodeYamlScalar(m[1]);
+		meta[key] = decodeYamlScalar(m[2]);
+		if (key == 'name' && nameIdx < 0) nameIdx = i;
+	}
+	return { flow: false, keyIndent: keyIndent, nameIdx: nameIdx, meta: meta };
+}
+
+function shiftLineIndent(line, delta) {
+	if (trim(line) == '') return '';
+	if (delta == 0) return line;
+	if (delta > 0) return spaces(delta) + line;
+	const drop = -delta;
+	const ind = leadingIndent(line);
+	return substr(line, ind < drop ? ind : drop);
+}
+
+function rewriteBlockProxy(itemLines, seqIndent, info, newName) {
+	if (info.flow) {
+		const first = itemLines[0];
+		const mapText = info.end > info.start
+			? substr(first, info.start, info.end - info.start + 1)
+			: substr(first, info.start);
+		const rewritten = rewriteFlowMapName(mapText, newName);
+		return [ `  - ${rewritten}` ];
+	}
+
+	const delta = 2 - seqIndent;
+	const out = [];
+	for (let i = 0; i < length(itemLines); i++) {
+		let ln = itemLines[i];
+		if (i == info.nameIdx) {
+			const colon = index(ln, ':');
+			if (colon >= 0) {
+				ln = substr(ln, 0, colon + 1) + ' ' + yaml_quote(newName);
+			}
+		}
+		const shifted = shiftLineIndent(ln, delta);
+		if (i == 0 || shifted != '') push(out, shifted);
+	}
+	return out;
+}
+
+function collectBlockSequence(lines, start, end) {
+	let seqIndent = -1;
+	const items = [];
+	let cur = null;
+	for (let j = start + 1; j < end; j++) {
+		const ln = lines[j];
+		const blank = isBlankOrComment(ln);
+		const ind = blank ? 0 : leadingIndent(ln);
+		if (seqIndent < 0) {
+			if (blank) continue;
+			if (substr(ln, ind, 1) != '-') return null;
+			seqIndent = ind;
+		}
+		const isItem = !blank && ind == seqIndent && substr(ln, ind, 1) == '-'
+			&& (ind + 1 >= length(ln) || substr(ln, ind + 1, 1) == ' ' || substr(ln, ind + 1, 1) == '\t');
+		if (isItem) {
+			cur = [ ln ];
+			push(items, cur);
+		} else if (cur != null) {
+			push(cur, ln);
+		}
+	}
+	if (seqIndent < 0) return null;
+	return { indent: seqIndent, items: items };
+}
+
+function nextTopLevelKey(lines, start) {
+	let end = start + 1;
+	while (end < length(lines) && !match(lines[end], /^[A-Za-z0-9_-]+[ \t]*:/)) end++;
+	return end;
+}
+
+function matchesGlobalExclude(rawName, finalName, excludePatterns) {
+	if (!excludePatterns || length(excludePatterns) == 0) return false;
+	const r = lc('' + (rawName ?? ''));
+	const f = lc('' + (finalName ?? ''));
+	for (let i = 0; i < length(excludePatterns); i++) {
+		const p = excludePatterns[i];
+		if (index(r, p) >= 0 || index(f, p) >= 0) return true;
+	}
+	return false;
+}
+
+function makeUniqueName(sourceName, rawName, usedNames) {
+	const prefix = (sourceName && length(sourceName) > 0) ? `[${sourceName}] ` : '';
+	const base = (length(prefix) > 0 && index(rawName, prefix) != 0) ? (prefix + rawName) : rawName;
+	let candidate = base;
+	let n = 2;
+	while (usedNames[lc(candidate)]) {
+		candidate = `${base} #${n}`;
+		n++;
+	}
+	usedNames[lc(candidate)] = true;
+	return candidate;
+}
+
+// Extract all proxy entries from one Clash/Mihomo YAML text.
+export function extract_proxies_from_yaml(raw, sourceId, sourceName, excludePatterns, usedNames, includeYaml) {
+	const nodes = [];
+	if (!raw || length(raw) == 0) return nodes;
+	const lines = split(replace(raw, /\r\n/g, '\n'), '\n');
+	const used = usedNames || {};
+
+	for (let i = 0; i < length(lines); i++) {
+		const km = match(lines[i], /^proxies[ \t]*:(.*)$/);
+		if (!km) continue;
+
+		const inlineClean = trim(stripYamlComment(km[1]));
+		if (inlineClean != '') {
+			if (substr(inlineClean, 0, 1) == '[') {
+				const entries = splitFlowTopLevel(flowInner(inlineClean, '[', ']'), ',');
+				for (let j = 0; j < length(entries); j++) {
+					const entry = trim(entries[j]);
+					if (substr(entry, 0, 1) != '{') continue;
+					const meta = flowMapFields(entry);
+					if (length(meta.name) == 0) continue;
+					const pref = (sourceName && length(sourceName) > 0) ? `[${sourceName}] ${meta.name}` : meta.name;
+					if (matchesGlobalExclude(meta.name, pref, excludePatterns)) continue;
+					const finalName = makeUniqueName(sourceName, meta.name, used);
+					push(nodes, {
+						name: finalName,
+						raw_name: meta.name,
+						type: meta.type || 'proxy',
+						server: meta.server || '',
+						port: meta.port || '',
+						source_id: sourceId,
+						source_name: sourceName,
+						yaml_lines: includeYaml ? [ `  - ${rewriteFlowMapName(entry, finalName)}` ] : null
+					});
+				}
+			}
+			break;
+		}
+
+		const end = nextTopLevelKey(lines, i);
+		const seq = collectBlockSequence(lines, i, end);
+		if (seq == null) break;
+
+		for (let j = 0; j < length(seq.items); j++) {
+			const item = seq.items[j];
+			const info = blockItemFields(item, seq.indent);
+			const meta = info.meta;
+			if (length(meta.name) == 0) continue;
+			const pref = (sourceName && length(sourceName) > 0) ? `[${sourceName}] ${meta.name}` : meta.name;
+			if (matchesGlobalExclude(meta.name, pref, excludePatterns)) continue;
+			const finalName = makeUniqueName(sourceName, meta.name, used);
+			push(nodes, {
+				name: finalName,
+				raw_name: meta.name,
+				type: meta.type || 'proxy',
+				server: meta.server || '',
+				port: meta.port || '',
+				source_id: sourceId,
+				source_name: sourceName,
+				yaml_lines: includeYaml ? rewriteBlockProxy(item, seq.indent, info, finalName) : null
+			});
+		}
+		break;
+	}
+	return nodes;
+};
+
+export function load_exclude_patterns(uci) {
+	const raw = uci_array(uci.get('concord', 'shunt', 'exclude_nodes'));
+	const out = [];
+	for (let i = 0; i < length(raw); i++) {
+		const kw = lc(trim('' + (raw[i] ?? '')));
+		if (length(kw) > 0) push(out, kw);
+	}
+	return out;
+};
+
+// Collect nodes from all subscriptions with pool_enabled != '0' (and optional pool_files).
+export function collect_pool_nodes(uci, includeYaml) {
+	const excludePatterns = load_exclude_patterns(uci);
+	const usedNames = {};
+	const allNodes = [];
+	const sources = [];
+
+	uci.foreach('concord', 'subscription', (s) => {
+		const sid = s['.name'];
+		const sname = s.name || sid;
+		const enabled = uci_bool(s.pool_enabled, true);
+		const path = `${SUBS_DIR}/${sid}.yaml`;
+		const downloaded = access(path, 'r') == true;
+		let count = 0;
+		if (enabled && downloaded) {
+			const st = stat(path);
+			if (!st || st.size <= 4 * 1024 * 1024) {
+				const raw = readfile(path) || '';
+				const extracted = extract_proxies_from_yaml(raw, sid, sname, excludePatterns, usedNames, includeYaml);
+				count = length(extracted);
+				for (let k = 0; k < count; k++) push(allNodes, extracted[k]);
+			}
+		}
+		push(sources, {
+			id: sid,
+			kind: 'subscription',
+			name: sname,
+			pool_enabled: enabled,
+			downloaded: downloaded,
+			count: count
+		});
+	});
+
+	const poolFiles = uci_array(uci.get('concord', 'config', 'pool_files'));
+	for (let i = 0; i < length(poolFiles); i++) {
+		const fn = trim('' + poolFiles[i]);
+		if (length(fn) == 0 || index(fn, '/') >= 0 || index(fn, '..') >= 0) continue;
+		const path = `${PROFILES_DIR}/${fn}`;
+		const downloaded = access(path, 'r') == true;
+		const sid = 'file:' + fn;
+		let count = 0;
+		if (downloaded) {
+			const raw = readfile(path) || '';
+			const label = replace(fn, /\.(ya?ml)$/i, '');
+			const extracted = extract_proxies_from_yaml(raw, sid, label, excludePatterns, usedNames, includeYaml);
+			count = length(extracted);
+			for (let k = 0; k < count; k++) push(allNodes, extracted[k]);
+		}
+		push(sources, {
+			id: sid,
+			kind: 'file',
+			name: fn,
+			pool_enabled: true,
+			downloaded: downloaded,
+			count: count
+		});
+	}
+
+	return {
+		nodes: allNodes,
+		sources: sources,
+		exclude_patterns: excludePatterns
+	};
+};
+
+// Compile keyword / regex filter expression:
+//   * `/pattern/` -> case-insensitive RegExp
+//   * `a|b|c` (or comma/newline separated) -> case-insensitive substring match
+export function compile_filter_matcher(expr) {
+	const raw = trim('' + (expr ?? ''));
+	if (length(raw) == 0) return null;
+	if (length(raw) >= 3 && substr(raw, 0, 1) == '/' && substr(raw, -1) == '/') {
+		const body = substr(raw, 1, length(raw) - 2);
+		try {
+			const re = regexp(body, 'i');
+			return (s) => match('' + (s ?? ''), re) != null;
+		} catch (e) {
+			// Fall through to literal match on invalid regex
+		}
+	}
+	const parts = split(replace(raw, /[\r\n,]+/g, '|'), '|');
+	const tokens = [];
+	for (let i = 0; i < length(parts); i++) {
+		const t = lc(trim(parts[i]));
+		if (length(t) > 0) push(tokens, t);
+	}
+	if (length(tokens) == 0) return null;
+	return (s) => {
+		const hay = lc('' + (s ?? ''));
+		for (let i = 0; i < length(tokens); i++) {
+			if (index(hay, tokens[i]) >= 0) return true;
+		}
+		return false;
+	};
+};
+
+const VALID_GROUP_TYPES = {
+	'select': true,
+	'url-test': true,
+	'fallback': true,
+	'load-balance': true
+};
+
+const BUILTIN_TARGETS = {
+	'DIRECT': true,
+	'REJECT': true,
+	'REJECT-DROP': true,
+	'PASS': true
+};
+
+export function load_custom_groups(uci) {
+	const groups = [];
+	const seenNames = {};
+	uci.foreach('concord', 'group', (g) => {
+		const gid = g['.name'];
+		const gname = trim('' + (g.name || ''));
+		if (length(gname) == 0 || seenNames[gname]) return;
+		seenNames[gname] = true;
+		const gtype = VALID_GROUP_TYPES[g.type] ? g.type : 'select';
+		const interval = max(10, min(86400, uci_int(g.interval, 60)));
+		const tolerance = max(0, min(5000, uci_int(g.tolerance, 50)));
+		const strategy = g.strategy == 'round-robin' ? 'round-robin' : 'consistent-hashing';
+		push(groups, {
+			id: gid,
+			name: gname,
+			type: gtype,
+			url: trim('' + (g.url || '')) || 'https://www.gstatic.com/generate_204',
+			interval: interval,
+			tolerance: tolerance,
+			strategy: strategy,
+			members: uci_array(g.members),
+			filter_subs: uci_array(g.filter_subs),
+			filter_include: trim('' + (g.filter_include || '')),
+			filter_exclude: trim('' + (g.filter_exclude || '')),
+			include_all: uci_bool(g.include_all, false)
+		});
+	});
+	return groups;
+};
+
+// Detect if adding edge `fromName -> toName` creates a cycle in group dependency graph.
+function createsCycle(edges, fromName, toName) {
+	if (fromName == toName) return true;
+	const visited = {};
+	const stack = [ toName ];
+	while (length(stack) > 0) {
+		const cur = pop(stack);
+		if (cur == fromName) return true;
+		if (visited[cur]) continue;
+		visited[cur] = true;
+		const nexts = edges[cur] || [];
+		for (let i = 0; i < length(nexts); i++) push(stack, nexts[i]);
+	}
+	return false;
+}
+
+// Resolve all custom groups against the pool node list, returning resolved member lists
+// and per-group match counts (exact vs filter).
+export function resolve_all_groups(groups, allNodes) {
+	const nodeSet = {};
+	for (let i = 0; i < length(allNodes); i++) nodeSet[allNodes[i].name] = true;
+
+	const groupSet = {};
+	for (let i = 0; i < length(groups); i++) groupSet[groups[i].name] = true;
+
+	const edges = {};
+	const resolved = [];
+
+	for (let i = 0; i < length(groups); i++) {
+		const g = groups[i];
+		const out = [];
+		const seen = {};
+		let exactCount = 0;
+		let filterCount = 0;
+		edges[g.name] = edges[g.name] || [];
+
+		// 1. Exact picks (nodes, nested groups, DIRECT/REJECT)
+		for (let j = 0; j < length(g.members); j++) {
+			const m = trim('' + g.members[j]);
+			if (length(m) == 0 || seen[m]) continue;
+			if (BUILTIN_TARGETS[m]) {
+				seen[m] = true;
+				push(out, m);
+				exactCount++;
+			} else if (groupSet[m]) {
+				if (!createsCycle(edges, g.name, m)) {
+					seen[m] = true;
+					push(out, m);
+					push(edges[g.name], m);
+					exactCount++;
+				}
+			} else if (nodeSet[m]) {
+				seen[m] = true;
+				push(out, m);
+				exactCount++;
+			}
+		}
+
+		// 2. Keyword / source filter
+		const filterActive = g.include_all || length(g.filter_include) > 0 || length(g.filter_subs) > 0;
+		if (filterActive) {
+			const inc = compile_filter_matcher(g.filter_include);
+			const exc = compile_filter_matcher(g.filter_exclude);
+			const subSet = {};
+			for (let j = 0; j < length(g.filter_subs); j++) subSet[g.filter_subs[j]] = true;
+			const restrictSubs = length(g.filter_subs) > 0;
+
+			for (let j = 0; j < length(allNodes); j++) {
+				const n = allNodes[j];
+				if (restrictSubs && !subSet[n.source_id]) continue;
+				if (inc && !inc(n.name)) continue;
+				if (exc && exc(n.name)) continue;
+				if (seen[n.name]) continue;
+				seen[n.name] = true;
+				push(out, n.name);
+				filterCount++;
+			}
+		}
+
+		if (length(out) == 0) push(out, 'DIRECT');
+
+		push(resolved, {
+			group: g,
+			proxies: out,
+			exact_count: exactCount,
+			filter_count: filterCount,
+			total_count: length(out)
+		});
+	}
+
+	return resolved;
+};
+
+// Emit `proxies:` and `proxy-groups:` YAML lines for pool mode.
+export function build_pool_yaml_sections(uci) {
+	const pool = collect_pool_nodes(uci, true);
+	const allNodes = pool.nodes;
+	let groups = load_custom_groups(uci);
+
+	// Auto-synthesize a safe default group when user hasn't created any group yet.
+	if (length(groups) == 0) {
+		groups = [{
+			id: '_default',
+			name: 'Proxy',
+			type: 'select',
+			url: 'https://www.gstatic.com/generate_204',
+			interval: 60,
+			tolerance: 50,
+			strategy: 'consistent-hashing',
+			members: [ 'DIRECT' ],
+			filter_subs: [],
+			filter_include: '',
+			filter_exclude: '',
+			include_all: true
+		}];
+	}
+
+	const resolved = resolve_all_groups(groups, allNodes);
+	const lines = [];
+
+	if (length(allNodes) == 0) {
+		push(lines, 'proxies: []');
+	} else {
+		push(lines, 'proxies:');
+		for (let i = 0; i < length(allNodes); i++) {
+			const yl = allNodes[i].yaml_lines || [];
+			for (let j = 0; j < length(yl); j++) push(lines, yl[j]);
+		}
+	}
+
+	push(lines, '');
+	push(lines, 'proxy-groups:');
+	const groupNames = [];
+	for (let i = 0; i < length(resolved); i++) {
+		const item = resolved[i];
+		const g = item.group;
+		push(groupNames, g.name);
+		push(lines, `  - name: ${yaml_quote(g.name)}`);
+		push(lines, `    type: ${g.type}`);
+		if (g.type != 'select') {
+			push(lines, `    url: ${yaml_quote(g.url)}`);
+			push(lines, `    interval: ${g.interval}`);
+			if (g.type == 'url-test' && g.tolerance > 0) {
+				push(lines, `    tolerance: ${g.tolerance}`);
+			}
+			if (g.type == 'load-balance') {
+				push(lines, `    strategy: ${g.strategy}`);
+			}
+		}
+		push(lines, '    proxies:');
+		for (let j = 0; j < length(item.proxies); j++) {
+			push(lines, `      - ${yaml_quote(item.proxies[j])}`);
+		}
+	}
+
+	return {
+		lines: lines,
+		group_names: groupNames,
+		node_count: length(allNodes),
+		first_group: length(groupNames) > 0 ? groupNames[0] : 'DIRECT'
+	};
+};

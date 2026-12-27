@@ -5,7 +5,8 @@
 
 import { access, lsdir, readfile, writefile, unlink, popen, stat, statvfs } from 'fs';
 import { cursor } from 'uci';
-import { shellquote, get_process_rss_kb, read_tail } from '/etc/concord/ucode/include.uc';
+import { shellquote, get_process_rss_kb, read_tail, uci_bool, uci_array } from '/etc/concord/ucode/include.uc';
+import { collect_pool_nodes, load_custom_groups, resolve_all_groups } from '/etc/concord/ucode/pool.uc';
 
 const PROFILES_DIR = '/etc/concord/profiles';
 const SUBS_DIR = '/etc/concord/subscriptions';
@@ -34,7 +35,7 @@ function get_running_pid() {
 	return pid;
 }
 
-function new_subscription_id(uci) {
+function new_section_id(uci, prefix) {
 	for (let i = 0; i < 16; i++) {
 		let hex = '';
 		const buf = readfile('/dev/urandom', 4);
@@ -44,11 +45,15 @@ function new_subscription_id(uci) {
 			hex = replace(trim(readfile('/proc/sys/kernel/random/uuid') || ''), /-/g, '');
 		}
 		if (length(hex) >= 8) {
-			const id = 'sub_' + lc(substr(hex, 0, 8));
+			const id = (prefix || 'sec_') + lc(substr(hex, 0, 8));
 			if (uci.get('concord', id) == null) return id;
 		}
 	}
 	return null;
+}
+
+function new_subscription_id(uci) {
+	return new_section_id(uci, 'sub_');
 }
 
 let cached_target = null;
@@ -222,6 +227,7 @@ const methods = {
 				core: core,
 				enabled: uci.get('concord', 'config', 'enabled') == '1',
 				core_only: uci.get('concord', 'config', 'core_only') == '1',
+				profile_mode: uci.get('concord', 'config', 'profile_mode') || 'profile',
 				profile: uci.get('concord', 'config', 'profile') || '',
 				core_storage: uci.get('concord', 'config', 'core_storage') || 'tmpfs',
 				tcp_mode: uci.get('concord', 'proxy', 'tcp_mode') || 'redirect',
@@ -325,6 +331,7 @@ const methods = {
 					url: s.url || '',
 					user_agent: s.user_agent || 'clash.meta',
 					auto_update: s.auto_update == '1',
+					pool_enabled: uci_bool(s.pool_enabled, true),
 					update_cron: s.update_cron || defCron,
 					updated_at: s.updated_at || '',
 					downloaded: st != null,
@@ -333,6 +340,7 @@ const methods = {
 			});
 
 			return {
+				profile_mode: uci.get('concord', 'config', 'profile_mode') || 'profile',
 				active: uci.get('concord', 'config', 'profile') || '',
 				files: files,
 				subscriptions: subs
@@ -404,7 +412,7 @@ const methods = {
 	},
 
 	save_subscription: {
-		args: { id: '', name: '', url: '', user_agent: 'clash.meta', auto_update: false, update_cron: '' },
+		args: { id: '', name: '', url: '', user_agent: 'clash.meta', auto_update: false, update_cron: '', pool_enabled: true },
 		call: function(req) {
 			const uci = cursor();
 			uci.load('concord');
@@ -430,6 +438,11 @@ const methods = {
 			uci.set('concord', sid, 'url', req.args?.url || '');
 			uci.set('concord', sid, 'user_agent', req.args?.user_agent || 'clash.meta');
 			uci.set('concord', sid, 'auto_update', req.args?.auto_update ? '1' : '0');
+			if (req.args?.pool_enabled !== undefined) {
+				uci.set('concord', sid, 'pool_enabled', req.args?.pool_enabled ? '1' : '0');
+			} else if (uci.get('concord', sid, 'pool_enabled') == null) {
+				uci.set('concord', sid, 'pool_enabled', '1');
+			}
 			if (length(rawCron) > 0) {
 				uci.set('concord', sid, 'update_cron', rawCron);
 			}
@@ -446,8 +459,9 @@ const methods = {
 			if (!sid) return { ok: false, error: 'invalid id' };
 			const uci = cursor();
 			uci.load('concord');
+			const pmode = uci.get('concord', 'config', 'profile_mode') || 'profile';
 			const active = uci.get('concord', 'config', 'profile') || '';
-			if (active == 'subscription:' + sid || active == sid) {
+			if (pmode != 'pool' && (active == 'subscription:' + sid || active == sid)) {
 				return { ok: false, error: '当前配置正在使用，请先切换其他配置' };
 			}
 			const sec = uci.get_all('concord', sid);
@@ -485,10 +499,253 @@ const methods = {
 		}
 	},
 
+	pool_nodes: {
+		call: function() {
+			const uci = cursor();
+			uci.load('concord');
+			const pmode = uci.get('concord', 'config', 'profile_mode') || 'profile';
+			const pool = collect_pool_nodes(uci, false);
+			const groups = load_custom_groups(uci);
+			const resolved = resolve_all_groups(groups, pool.nodes);
+			const groupOut = [];
+			for (let i = 0; i < length(resolved); i++) {
+				const item = resolved[i];
+				const g = item.group;
+				const preview = [];
+				for (let j = 0; j < length(item.proxies) && j < 6; j++) push(preview, item.proxies[j]);
+				push(groupOut, {
+					id: g.id,
+					name: g.name,
+					type: g.type,
+					url: g.url,
+					interval: g.interval,
+					tolerance: g.tolerance,
+					strategy: g.strategy,
+					members: g.members,
+					filter_subs: g.filter_subs,
+					filter_include: g.filter_include,
+					filter_exclude: g.filter_exclude,
+					include_all: g.include_all,
+					exact_count: item.exact_count,
+					filter_count: item.filter_count,
+					total_count: item.total_count,
+					preview: preview
+				});
+			}
+			const nodeOut = [];
+			for (let i = 0; i < length(pool.nodes); i++) {
+				const n = pool.nodes[i];
+				push(nodeOut, {
+					name: n.name,
+					raw_name: n.raw_name,
+					type: n.type,
+					server: n.server,
+					port: n.port,
+					source_id: n.source_id,
+					source_name: n.source_name
+				});
+			}
+			return {
+				profile_mode: pmode,
+				sources: pool.sources,
+				nodes: nodeOut,
+				groups: groupOut,
+				exclude_nodes: uci_array(uci.get('concord', 'shunt', 'exclude_nodes'))
+			};
+		}
+	},
+
+	save_group: {
+		args: {
+			id: '',
+			name: '',
+			type: 'select',
+			url: 'https://www.gstatic.com/generate_204',
+			interval: 60,
+			tolerance: 50,
+			strategy: 'consistent-hashing',
+			members: [],
+			filter_subs: [],
+			filter_include: '',
+			filter_exclude: '',
+			include_all: false
+		},
+		call: function(req) {
+			const uci = cursor();
+			uci.load('concord');
+			const gname = trim('' + (req.args?.name ?? ''));
+			if (length(gname) == 0 || length(gname) > 64 || match(gname, /[\r\n\t]/)) {
+				return { ok: false, error: '策略组名称不能为空且不能包含换行符（最多 64 字符）' };
+			}
+			if (index(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'GLOBAL'], gname) >= 0) {
+				return { ok: false, error: '策略组名称不能使用内置保留字' };
+			}
+			const gtype = '' + (req.args?.type ?? 'select');
+			if (index(['select', 'url-test', 'fallback', 'load-balance'], gtype) < 0) {
+				return { ok: false, error: '不支持的策略组类型' };
+			}
+			const gurl = trim('' + (req.args?.url ?? 'https://www.gstatic.com/generate_204')) || 'https://www.gstatic.com/generate_204';
+			if (match(gurl, /[\r\n\t]/)) {
+				return { ok: false, error: '测速 URL 格式无效' };
+			}
+			const interval = max(10, min(86400, int(req.args?.interval) || 60));
+			const tolerance = max(0, min(5000, int(req.args?.tolerance) ?? 50));
+			const strategy = req.args?.strategy == 'round-robin' ? 'round-robin' : 'consistent-hashing';
+
+			let gid = safe_name(req.args?.id);
+			let oldName = '';
+			if (!gid) {
+				gid = new_section_id(uci, 'grp_');
+				if (!gid) return { ok: false, error: '无法生成策略组 ID' };
+			} else {
+				const sec = uci.get_all('concord', gid);
+				if (sec != null && sec['.type'] != 'group') {
+					return { ok: false, error: '目标 section 不是策略组' };
+				}
+				if (sec != null) oldName = trim('' + (sec.name || ''));
+			}
+
+			let dup = false;
+			uci.foreach('concord', 'group', (g) => {
+				if (g['.name'] != gid && trim('' + (g.name || '')) == gname) dup = true;
+			});
+			if (dup) return { ok: false, error: `已存在同名策略组「${gname}」` };
+
+			const cleanList = (arr) => {
+				const out = [];
+				const seen = {};
+				if (type(arr) != 'array') return out;
+				for (let i = 0; i < length(arr); i++) {
+					const v = trim('' + (arr[i] ?? ''));
+					if (length(v) == 0 || match(v, /[\r\n]/) || seen[v]) continue;
+					seen[v] = true;
+					push(out, v);
+				}
+				return out;
+			};
+
+			const members = cleanList(req.args?.members);
+			const filterSubs = cleanList(req.args?.filter_subs);
+			const filterInc = replace(trim('' + (req.args?.filter_include ?? '')), /[\r\n]+/g, '|');
+			const filterExc = replace(trim('' + (req.args?.filter_exclude ?? '')), /[\r\n]+/g, '|');
+
+			uci.set('concord', gid, 'group');
+			uci.set('concord', gid, 'name', gname);
+			uci.set('concord', gid, 'type', gtype);
+			uci.set('concord', gid, 'url', gurl);
+			uci.set('concord', gid, 'interval', '' + interval);
+			uci.set('concord', gid, 'tolerance', '' + tolerance);
+			uci.set('concord', gid, 'strategy', strategy);
+			uci.delete('concord', gid, 'members');
+			if (length(members) > 0) uci.set('concord', gid, 'members', members);
+			uci.delete('concord', gid, 'filter_subs');
+			if (length(filterSubs) > 0) uci.set('concord', gid, 'filter_subs', filterSubs);
+			uci.set('concord', gid, 'filter_include', filterInc);
+			uci.set('concord', gid, 'filter_exclude', filterExc);
+			uci.set('concord', gid, 'include_all', req.args?.include_all ? '1' : '0');
+
+			// Keep references intact when renaming an existing group
+			if (length(oldName) > 0 && oldName != gname) {
+				const routeKeys = ['route_ads', 'route_aigc', 'route_streaming', 'route_google', 'route_telegram', 'route_cn', 'route_default'];
+				for (let i = 0; i < length(routeKeys); i++) {
+					if (uci.get('concord', 'shunt', routeKeys[i]) == oldName) {
+						uci.set('concord', 'shunt', routeKeys[i], gname);
+					}
+				}
+				const otherUpdates = [];
+				uci.foreach('concord', 'group', (g) => {
+					if (g['.name'] == gid) return;
+					const ms = uci_array(g.members);
+					let changed = false;
+					const next = [];
+					for (let j = 0; j < length(ms); j++) {
+						if (ms[j] == oldName) { push(next, gname); changed = true; }
+						else push(next, ms[j]);
+					}
+					if (changed) push(otherUpdates, { id: g['.name'], members: next });
+				});
+				for (let i = 0; i < length(otherUpdates); i++) {
+					uci.set('concord', otherUpdates[i].id, 'members', otherUpdates[i].members);
+				}
+			}
+
+			uci.commit('concord');
+			return { ok: true, id: gid, name: gname };
+		}
+	},
+
+	delete_group: {
+		args: { id: '' },
+		call: function(req) {
+			const gid = safe_name(req.args?.id);
+			if (!gid) return { ok: false, error: 'invalid id' };
+			const uci = cursor();
+			uci.load('concord');
+			const sec = uci.get_all('concord', gid);
+			if (sec == null || sec['.type'] != 'group') {
+				return { ok: false, error: 'group not found' };
+			}
+			const oldName = trim('' + (sec.name || ''));
+			uci.delete('concord', gid);
+			if (length(oldName) > 0) {
+				const otherUpdates = [];
+				uci.foreach('concord', 'group', (g) => {
+					const ms = uci_array(g.members);
+					const next = filter(ms, (x) => x != oldName);
+					if (length(next) != length(ms)) push(otherUpdates, { id: g['.name'], members: next });
+				});
+				for (let i = 0; i < length(otherUpdates); i++) {
+					uci.delete('concord', otherUpdates[i].id, 'members');
+					if (length(otherUpdates[i].members) > 0) {
+						uci.set('concord', otherUpdates[i].id, 'members', otherUpdates[i].members);
+					}
+				}
+			}
+			uci.commit('concord');
+			return { ok: true };
+		}
+	},
+
+	reorder_group: {
+		args: { id: '', direction: 'up' },
+		call: function(req) {
+			const gid = safe_name(req.args?.id);
+			const dir = req.args?.direction;
+			if (!gid || (dir != 'up' && dir != 'down')) return { ok: false, error: 'invalid args' };
+			const uci = cursor();
+			uci.load('concord');
+			const entries = [];
+			uci.foreach('concord', 'group', (g) => {
+				push(entries, { id: g['.name'], idx: g['.index'] });
+			});
+			let pos = -1;
+			for (let i = 0; i < length(entries); i++) {
+				if (entries[i].id == gid) { pos = i; break; }
+			}
+			if (pos < 0) return { ok: false, error: 'group not found' };
+			const swapPos = dir == 'up' ? pos - 1 : pos + 1;
+			if (swapPos < 0 || swapPos >= length(entries)) return { ok: true };
+			const targetUciIdx = entries[swapPos].idx;
+			uci.reorder('concord', gid, targetUciIdx);
+			uci.commit('concord');
+			return { ok: true };
+		}
+	},
+
 	profile_groups: {
 		call: function() {
 			const uci = cursor();
 			uci.load('concord');
+			const pmode = uci.get('concord', 'config', 'profile_mode') || 'profile';
+			if (pmode == 'pool') {
+				const groups = [];
+				uci.foreach('concord', 'group', (g) => {
+					const gn = trim('' + (g.name || ''));
+					if (length(gn) > 0 && index(groups, gn) < 0) push(groups, gn);
+				});
+				if (length(groups) == 0) push(groups, 'Proxy');
+				return { groups: groups, profile_mode: 'pool' };
+			}
 			const profile = uci.get('concord', 'config', 'profile') || '';
 			let path = '';
 			if (index(profile, 'file:') == 0) {

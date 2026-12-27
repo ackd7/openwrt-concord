@@ -126,13 +126,16 @@ update_auto_sub() {
 	[ -z "$sec" ] && return 1
 	concord_prepare_dirs
 	config_load concord
-	local auto_u active
+	local auto_u active profile_mode pool_en
 	config_get_bool auto_u "$sec" "auto_update" 0
 	config_get active "config" "profile" ""
+	config_get profile_mode "config" "profile_mode" "profile"
+	config_get_bool pool_en "$sec" "pool_enabled" 1
 	[ "$auto_u" = 1 ] || return 0
 	if update_subscription "$sec"; then
-		if [ "$active" = "subscription:${sec}" ] && [ -f "$PID_FILE_PATH" ] && kill -0 "$(cat "$PID_FILE_PATH" 2>/dev/null)" 2>/dev/null; then
-			concord_log "Subscription" "Active subscription '${sec}' updated; reloading Concord..."
+		if { [ "$active" = "subscription:${sec}" ] || { [ "$profile_mode" = "pool" ] && [ "$pool_en" = 1 ]; }; } \
+			&& [ -f "$PID_FILE_PATH" ] && kill -0 "$(cat "$PID_FILE_PATH" 2>/dev/null)" 2>/dev/null; then
+			concord_log "Subscription" "Subscription '${sec}' updated; reloading Concord..."
 			/etc/init.d/concord reload
 		fi
 	fi
@@ -141,8 +144,9 @@ update_auto_sub() {
 update_auto_subscriptions() {
 	concord_prepare_dirs
 	config_load concord
-	local active auto_secs="" updated_active=0 sec
+	local active profile_mode auto_secs="" updated_active=0 sec pool_en
 	config_get active "config" "profile" ""
+	config_get profile_mode "config" "profile_mode" "profile"
 
 	# Collect section IDs first so update_subscription's config_load never mutates active iteration state
 	_collect_auto_sub() {
@@ -155,7 +159,11 @@ update_auto_subscriptions() {
 
 	for sec in $auto_secs; do
 		if update_subscription "$sec"; then
-			[ "$active" = "subscription:${sec}" ] && updated_active=1
+			config_load concord
+			config_get_bool pool_en "$sec" "pool_enabled" 1
+			if [ "$active" = "subscription:${sec}" ] || { [ "$profile_mode" = "pool" ] && [ "$pool_en" = 1 ]; }; then
+				updated_active=1
+			fi
 		fi
 	done
 
@@ -240,6 +248,18 @@ test_profile() {
 
 prepare_runtime_profile() {
 	local profile="$1"
+	local profile_mode
+	config_get profile_mode "config" "profile_mode" "profile"
+
+	if [ "$profile_mode" = "pool" ]; then
+		concord_log "Profile" "Synthesizing runtime config from multi-subscription node pool & custom groups..."
+		if ! ucode -S "$MIXIN_UC" --pool "$RUN_PROFILE_PATH"; then
+			concord_log "Profile" "Node pool synthesis failed."
+			return 1
+		fi
+		return 0
+	fi
+
 	local ptype="${profile%%:*}"
 	local pid="${profile#*:}"
 	local src=""

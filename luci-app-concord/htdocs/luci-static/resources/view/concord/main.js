@@ -92,6 +92,20 @@ const PICKER_OPTIONS = {
 		{ value: '30 3 * * 1', label: '每周一 03:30', desc: '每周一凌晨更新一次（Cron: 30 3 * * 1）' },
 		{ value: '30 3 * * 0', label: '每周日 03:30', desc: '每周日凌晨更新一次（Cron: 30 3 * * 0）' },
 		{ value: '__custom__', label: '自定义 Cron 表达式...', desc: '手动输入标准 5 段 Cron（分 时 日 月 周）' }
+	],
+	profile_mode: [
+		{ value: 'pool', label: '多订阅节点池 + 自建策略组（类 PassWall / daed）', desc: '订阅仅用于拉取节点，忽略机场自带策略组与规则；可混编多订阅并自由创建策略组与分流' },
+		{ value: 'profile', label: '传统单订阅整包模式', desc: '启用单个订阅或本地 YAML 配置文件，保留其原有策略组与规则（可叠加分流覆写）' }
+	],
+	group_type: [
+		{ value: 'select', label: '手动选择 (select)', desc: '自由切换节点或嵌套其他策略组，支持持久化选中项' },
+		{ value: 'url-test', label: '自动测速最快 (url-test)', desc: '按间隔自动探测延迟并选最快节点（类似 PassWall leastPing）' },
+		{ value: 'fallback', label: '故障转移 (fallback)', desc: '按先后顺序优先走主节点，不可用时自动切到后续兜底节点' },
+		{ value: 'load-balance', label: '负载均衡 (load-balance)', desc: '按哈希或轮询将连接分散至多个节点' }
+	],
+	lb_strategy: [
+		{ value: 'consistent-hashing', label: '一致性哈希 (consistent-hashing)', desc: '同一目标站固定落到同一节点，减少风控与跳 IP' },
+		{ value: 'round-robin', label: '轮询 (round-robin)', desc: '按顺序轮流分配连接' }
 	]
 };
 
@@ -190,22 +204,26 @@ return view.extend({
 		return Promise.all([
 			uci.load('concord'),
 			api.status().catch(() => null),
-			api.listProfiles().catch(() => ({ active: '', files: [], subscriptions: [] })),
-			api.profileGroups().catch(() => ({ groups: [] }))
+			api.listProfiles().catch(() => ({ profile_mode: 'profile', active: '', files: [], subscriptions: [] })),
+			api.profileGroups().catch(() => ({ groups: [] })),
+			api.poolNodes().catch(() => ({ profile_mode: 'profile', sources: [], nodes: [], groups: [], exclude_nodes: [] }))
 		]);
 	},
 
 	render: function(data) {
 		const initialStatus = data[1] || {};
-		const initialProfiles = data[2] || { active: '', files: [], subscriptions: [] };
+		const initialProfiles = data[2] || { profile_mode: 'profile', active: '', files: [], subscriptions: [] };
 		const initialGroups = (data[3] && Array.isArray(data[3].groups)) ? data[3].groups : [];
+		const initialPool = data[4] || { profile_mode: 'profile', sources: [], nodes: [], groups: [], exclude_nodes: [] };
 
 		const state = {
 			tab: this.getInitialTab(),
 			theme: localStorage.getItem('concord_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
 			status: initialStatus,
+			profileMode: uci.get('concord', 'config', 'profile_mode') || initialProfiles.profile_mode || 'profile',
 			profiles: initialProfiles,
 			profileGroups: initialGroups,
+			pool: initialPool,
 			proxies: null,
 			proxiesLoading: false,
 			proxiesError: '',
@@ -295,25 +313,31 @@ return view.extend({
 			if (focusTarget) focusTarget.focus();
 		};
 
+		let closeGroupModal = () => {};
 		const onDocumentKeydown = (ev) => {
-			if (!sheetBackdrop.classList.contains('is-open')) return;
-			if (ev.key === 'Escape') {
-				ev.preventDefault();
-				closeSheet();
+			if (sheetBackdrop.classList.contains('is-open')) {
+				if (ev.key === 'Escape') {
+					ev.preventDefault();
+					closeSheet();
+					return;
+				}
+				if (ev.key === 'Tab') {
+					const focusables = Array.from(sheetBackdrop.querySelectorAll('button:not([disabled])'));
+					if (focusables.length === 0) return;
+					const first = focusables[0];
+					const last = focusables[focusables.length - 1];
+					if (ev.shiftKey && document.activeElement === first) {
+						ev.preventDefault();
+						last.focus();
+					} else if (!ev.shiftKey && document.activeElement === last) {
+						ev.preventDefault();
+						first.focus();
+					}
+				}
 				return;
 			}
-			if (ev.key === 'Tab') {
-				const focusables = Array.from(sheetBackdrop.querySelectorAll('button:not([disabled])'));
-				if (focusables.length === 0) return;
-				const first = focusables[0];
-				const last = focusables[focusables.length - 1];
-				if (ev.shiftKey && document.activeElement === first) {
-					ev.preventDefault();
-					last.focus();
-				} else if (!ev.shiftKey && document.activeElement === last) {
-					ev.preventDefault();
-					first.focus();
-				}
+			if (ev.key === 'Escape') {
+				closeGroupModal();
 			}
 		};
 		document.addEventListener('keydown', onDocumentKeydown);
@@ -361,8 +385,14 @@ return view.extend({
 				loadProxies();
 				loadConnections(false);
 			}
-			if (tabId === 'shunt') refreshProfileGroups();
-			if (tabId === 'profiles') refreshProfiles();
+			if (tabId === 'shunt') {
+				refreshPoolData();
+				refreshProfileGroups();
+			}
+			if (tabId === 'profiles') {
+				refreshProfiles();
+				refreshPoolData();
+			}
 			if (tabId === 'logs') refreshLogs();
 		};
 
@@ -1052,6 +1082,644 @@ return view.extend({
 			])
 		]);
 
+		// ==================== CUSTOM GROUPS & NODE POOL EDITOR ====================
+		const GROUP_TYPE_SHORT = {
+			'select': '手选',
+			'url-test': '自动测速',
+			'fallback': '故障转移',
+			'load-balance': '负载均衡'
+		};
+
+		const compileClientMatcher = (expr) => {
+			const raw = String(expr || '').trim();
+			if (!raw) return null;
+			if (raw.length >= 3 && raw.startsWith('/') && raw.endsWith('/')) {
+				try {
+					const re = new RegExp(raw.slice(1, -1), 'i');
+					return (s) => re.test(String(s || ''));
+				} catch (e) {}
+			}
+			const tokens = raw.replace(/[\r\n,]+/g, '|').split('|').map((t) => t.trim().toLowerCase()).filter(Boolean);
+			if (tokens.length === 0) return null;
+			return (s) => {
+				const hay = String(s || '').toLowerCase();
+				return tokens.some((t) => hay.indexOf(t) >= 0);
+			};
+		};
+
+		const computePreviewMatches = (gDraft) => {
+			const allNodes = (state.pool && Array.isArray(state.pool.nodes)) ? state.pool.nodes : [];
+			const nodeSet = new Set(allNodes.map((n) => n.name));
+			const groupSet = new Set(((state.pool && state.pool.groups) || []).map((g) => g.name).filter((n) => n !== gDraft.name));
+			const builtins = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS']);
+			const seen = new Set();
+			const exact = [];
+			for (const m of (gDraft.members || [])) {
+				if (!m || seen.has(m)) continue;
+				if (builtins.has(m) || groupSet.has(m) || nodeSet.has(m)) {
+					seen.add(m);
+					exact.push(m);
+				}
+			}
+			const filtered = [];
+			const hasFilter = !!gDraft.include_all || String(gDraft.filter_include || '').trim().length > 0 || (gDraft.filter_subs || []).length > 0;
+			if (hasFilter) {
+				const inc = compileClientMatcher(gDraft.filter_include);
+				const exc = compileClientMatcher(gDraft.filter_exclude);
+				const subSet = new Set(gDraft.filter_subs || []);
+				const restrict = subSet.size > 0;
+				for (const n of allNodes) {
+					if (restrict && !subSet.has(n.source_id)) continue;
+					if (inc && !inc(n.name)) continue;
+					if (exc && exc(n.name)) continue;
+					if (seen.has(n.name)) continue;
+					seen.add(n.name);
+					filtered.push(n.name);
+				}
+			}
+			const all = exact.concat(filtered);
+			return { exactCount: exact.length, filterCount: filtered.length, total: all.length, list: all };
+		};
+
+		const customGroupsTbody = el('tbody');
+		const poolSummaryDesc = el('p', { className: 'cd-card-desc', textContent: '正在读取节点池...' });
+		const poolModeNotice = el('div', { className: 'cd-mode-note', hidden: true });
+		const shuntApplyModeRow = el('div', { className: 'cd-row' });
+
+		// Group Editor Modal DOM
+		const gmTitle = el('h3', { className: 'cd-sheet-title', textContent: '新建策略组' });
+		const gmNameInp = el('input', { type: 'text', className: 'cd-input', placeholder: '例如：日常代理、AIGC与流媒体、香港自选' });
+		const gmTypeSpan = el('span', { textContent: optionLabel('group_type', 'select') });
+		const gmUrlInp = el('input', { type: 'text', className: 'cd-input', value: 'https://www.gstatic.com/generate_204', placeholder: 'https://www.gstatic.com/generate_204' });
+		const gmIntervalInp = el('input', { type: 'number', className: 'cd-input', value: '60', min: '10', max: '86400' });
+		const gmTolInp = el('input', { type: 'number', className: 'cd-input', value: '50', min: '0', max: '5000' });
+		const gmStratSpan = el('span', { textContent: optionLabel('lb_strategy', 'consistent-hashing') });
+		const gmProbeBox = el('div', { className: 'cd-grid-2', style: 'margin-bottom:0' });
+		const gmTolWrap = el('div', { className: 'cd-field-group' }, [
+			el('label', { className: 'cd-field-label', textContent: '切换容差 tolerance (ms)' }),
+			gmTolInp
+		]);
+		const gmStratWrap = el('div', { className: 'cd-field-group' });
+		const gmSelectedBar = el('div', { className: 'cd-selected-bar' });
+		const gmSearchInp = el('input', { type: 'text', className: 'cd-input', placeholder: '搜索节点名、服务器或协议类型...' });
+		const gmSourceChips = el('div', { className: 'cd-chip-row' });
+		const gmPickGrid = el('div', { className: 'cd-pick-grid' });
+		const gmFilterSubChips = el('div', { className: 'cd-chip-row' });
+		const gmFilterIncInp = el('input', { type: 'text', className: 'cd-input', placeholder: '包含关键词（| 分隔多词，如 香港|台湾，或 /正则/）' });
+		const gmFilterExcInp = el('input', { type: 'text', className: 'cd-input', placeholder: '排除关键词（如 tuic|剩余流量|套餐到期|重置）' });
+		const gmIncludeAllSw = el('button', { type: 'button', role: 'switch', className: 'cd-switch', 'aria-label': '收入所选来源全部节点', 'aria-checked': 'false' });
+		const gmPreviewBox = el('div', { className: 'cd-preview-box' });
+
+		let gmDraft = null;
+		let gmPickSource = '__all__';
+		let gmReturnFocus = null;
+
+		const gmTypeBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => {
+				if (!gmDraft) return;
+				openPicker('策略组类型', PICKER_OPTIONS.group_type, gmDraft.type, (v, lbl) => {
+					gmDraft.type = v;
+					gmTypeSpan.textContent = lbl;
+					syncGmProbeVisibility();
+				});
+			}
+		}, [gmTypeSpan, el('span', { innerHTML: ICONS.chevron })]);
+
+		const gmStratBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => {
+				if (!gmDraft) return;
+				openPicker('负载均衡策略', PICKER_OPTIONS.lb_strategy, gmDraft.strategy, (v, lbl) => {
+					gmDraft.strategy = v;
+					gmStratSpan.textContent = lbl;
+				});
+			}
+		}, [gmStratSpan, el('span', { innerHTML: ICONS.chevron })]);
+
+		gmStratWrap.appendChild(el('label', { className: 'cd-field-label', textContent: '负载均衡策略' }));
+		gmStratWrap.appendChild(gmStratBtn);
+
+		gmProbeBox.appendChild(el('div', { className: 'cd-field-group' }, [
+			el('label', { className: 'cd-field-label', textContent: '健康检测 URL' }),
+			gmUrlInp
+		]));
+		gmProbeBox.appendChild(el('div', { className: 'cd-field-group' }, [
+			el('label', { className: 'cd-field-label', textContent: '检测间隔 (秒)' }),
+			gmIntervalInp
+		]));
+		gmProbeBox.appendChild(gmTolWrap);
+		gmProbeBox.appendChild(gmStratWrap);
+
+		const syncGmProbeVisibility = () => {
+			const t = (gmDraft && gmDraft.type) || 'select';
+			gmProbeBox.hidden = (t === 'select');
+			gmTolWrap.hidden = (t !== 'url-test');
+			gmStratWrap.hidden = (t !== 'load-balance');
+		};
+
+		const renderGmPreview = () => {
+			if (!gmDraft) return;
+			gmDraft.name = gmNameInp.value.trim();
+			gmDraft.filter_include = gmFilterIncInp.value.trim();
+			gmDraft.filter_exclude = gmFilterExcInp.value.trim();
+			const res = computePreviewMatches(gmDraft);
+			gmPreviewBox.innerHTML = '';
+			gmPreviewBox.appendChild(el('strong', {
+				textContent: '实时匹配结果：精确勾选 ' + res.exactCount + ' 项 + 关键词筛选新增 ' + res.filterCount + ' 项 = 共 ' + res.total + ' 项'
+			}));
+			if (res.total === 0) {
+				gmPreviewBox.appendChild(el('span', { textContent: '当前无匹配成员，运行时将自动兜底为 DIRECT。' }));
+			} else {
+				const head = res.list.slice(0, 6).join(' 、 ');
+				gmPreviewBox.appendChild(el('span', { textContent: '预览：' + head + (res.total > 6 ? (' 等共 ' + res.total + ' 项') : '') }));
+			}
+		};
+
+		const renderGmSelectedBar = () => {
+			if (!gmDraft) return;
+			gmSelectedBar.innerHTML = '';
+			if (gmDraft.members.length === 0) {
+				gmSelectedBar.appendChild(el('span', { className: 'cd-field-hint', textContent: '尚未精确勾选任何节点（可直接在下方点击勾选，或仅使用关键词筛选）' }));
+				return;
+			}
+			gmDraft.members.forEach((m, idx) => {
+				const pill = el('span', { className: 'cd-member-pill' }, [
+					el('span', { className: 'cd-member-pill-name', textContent: (idx + 1) + '. ' + m, title: m }),
+					idx > 0 ? el('button', {
+						type: 'button',
+						className: 'cd-member-pill-act',
+						textContent: '←',
+						title: '前移',
+						onClick: () => {
+							const tmp = gmDraft.members[idx - 1];
+							gmDraft.members[idx - 1] = gmDraft.members[idx];
+							gmDraft.members[idx] = tmp;
+							renderGmSelectedBar();
+							renderGmPreview();
+						}
+					}) : null,
+					idx < gmDraft.members.length - 1 ? el('button', {
+						type: 'button',
+						className: 'cd-member-pill-act',
+						textContent: '→',
+						title: '后移',
+						onClick: () => {
+							const tmp = gmDraft.members[idx + 1];
+							gmDraft.members[idx + 1] = gmDraft.members[idx];
+							gmDraft.members[idx] = tmp;
+							renderGmSelectedBar();
+							renderGmPreview();
+						}
+					}) : null,
+					el('button', {
+						type: 'button',
+						className: 'cd-member-pill-act',
+						textContent: '×',
+						title: '移除',
+						onClick: () => {
+							gmDraft.members.splice(idx, 1);
+							renderGmSelectedBar();
+							renderGmPickGrid();
+							renderGmPreview();
+						}
+					})
+				]);
+				gmSelectedBar.appendChild(pill);
+			});
+		};
+
+		const renderGmPickGrid = () => {
+			if (!gmDraft) return;
+			gmPickGrid.innerHTML = '';
+			const q = gmSearchInp.value.trim().toLowerCase();
+			const selectedSet = new Set(gmDraft.members);
+			const items = [];
+			const curName = gmNameInp.value.trim() || gmDraft.name;
+
+			if (gmPickSource === '__all__' || gmPickSource === '__groups__') {
+				items.push({ name: 'DIRECT', sub: '内置策略', proto: '直连' });
+				items.push({ name: 'REJECT', sub: '内置策略', proto: '拦截' });
+				for (const g of ((state.pool && state.pool.groups) || [])) {
+					if (g.name === curName) continue;
+					items.push({ name: g.name, sub: '策略组', proto: GROUP_TYPE_SHORT[g.type] || g.type });
+				}
+			}
+			if (gmPickSource !== '__groups__') {
+				for (const n of ((state.pool && state.pool.nodes) || [])) {
+					if (gmPickSource !== '__all__' && n.source_id !== gmPickSource) continue;
+					items.push({ name: n.name, sub: n.source_name, proto: String(n.type || 'proxy').toUpperCase(), server: n.server || '' });
+				}
+			}
+
+			const filtered = q
+				? items.filter((it) => it.name.toLowerCase().indexOf(q) >= 0 || it.proto.toLowerCase().indexOf(q) >= 0 || (it.server && it.server.toLowerCase().indexOf(q) >= 0))
+				: items;
+
+			if (filtered.length === 0) {
+				gmPickGrid.appendChild(el('span', { className: 'cd-field-hint', textContent: '未找到匹配节点，请调整搜索词或先在「配置订阅」中拉取订阅。' }));
+				return;
+			}
+
+			for (const it of filtered.slice(0, 180)) {
+				const isSel = selectedSet.has(it.name);
+				const btn = el('button', {
+					type: 'button',
+					className: 'cd-pick-item' + (isSel ? ' is-selected' : ''),
+					title: it.name,
+					onClick: () => {
+						const i = gmDraft.members.indexOf(it.name);
+						if (i >= 0) gmDraft.members.splice(i, 1);
+						else gmDraft.members.push(it.name);
+						renderGmSelectedBar();
+						renderGmPickGrid();
+						renderGmPreview();
+					}
+				}, [
+					el('span', { className: 'cd-node-name', textContent: it.name }),
+					el('span', { className: 'cd-pick-item-meta' }, [
+						el('span', { textContent: it.sub }),
+						el('span', { textContent: it.proto })
+					])
+				]);
+				gmPickGrid.appendChild(btn);
+			}
+		};
+
+		const renderGmSourceChips = () => {
+			gmSourceChips.innerHTML = '';
+			const sources = ((state.pool && state.pool.sources) || []).filter((s) => s.pool_enabled && s.downloaded);
+			const chipDefs = [
+				{ id: '__all__', label: '全部 (' + (((state.pool && state.pool.nodes) || []).length) + ')' },
+				{ id: '__groups__', label: '策略组与内置' }
+			];
+			for (const s of sources) chipDefs.push({ id: s.id, label: s.name + ' (' + s.count + ')' });
+
+			for (const c of chipDefs) {
+				gmSourceChips.appendChild(el('button', {
+					type: 'button',
+					className: 'cd-chip',
+					'aria-pressed': gmPickSource === c.id ? 'true' : 'false',
+					textContent: c.label,
+					onClick: () => {
+						gmPickSource = c.id;
+						renderGmSourceChips();
+						renderGmPickGrid();
+					}
+				}));
+			}
+
+			gmFilterSubChips.innerHTML = '';
+			if (sources.length === 0) {
+				gmFilterSubChips.appendChild(el('span', { className: 'cd-field-hint', textContent: '暂无已启用且已拉取的节点池订阅' }));
+			} else {
+				const activeSet = new Set((gmDraft && gmDraft.filter_subs) || []);
+				gmFilterSubChips.appendChild(el('button', {
+					type: 'button',
+					className: 'cd-chip',
+					'aria-pressed': activeSet.size === 0 ? 'true' : 'false',
+					textContent: '全部已启用订阅',
+					onClick: () => {
+						gmDraft.filter_subs = [];
+						renderGmSourceChips();
+						renderGmPreview();
+					}
+				}));
+				for (const s of sources) {
+					const on = activeSet.has(s.id);
+					gmFilterSubChips.appendChild(el('button', {
+						type: 'button',
+						className: 'cd-chip',
+						'aria-pressed': on ? 'true' : 'false',
+						textContent: s.name + ' (' + s.count + ')',
+						onClick: () => {
+							const idx = gmDraft.filter_subs.indexOf(s.id);
+							if (idx >= 0) gmDraft.filter_subs.splice(idx, 1);
+							else gmDraft.filter_subs.push(s.id);
+							renderGmSourceChips();
+							renderGmPreview();
+						}
+					}));
+				}
+			}
+		};
+
+		gmIncludeAllSw.addEventListener('click', () => {
+			if (!gmDraft) return;
+			gmDraft.include_all = !gmDraft.include_all;
+			gmIncludeAllSw.setAttribute('aria-checked', gmDraft.include_all ? 'true' : 'false');
+			renderGmPreview();
+		});
+		gmSearchInp.addEventListener('input', renderGmPickGrid);
+		gmFilterIncInp.addEventListener('input', renderGmPreview);
+		gmFilterExcInp.addEventListener('input', renderGmPreview);
+		gmNameInp.addEventListener('input', renderGmPreview);
+
+		const saveGroupModal = async (andReload) => {
+			if (!gmDraft) return;
+			const name = gmNameInp.value.trim();
+			if (!name) {
+				showToast('请填写策略组名称');
+				gmNameInp.focus();
+				return;
+			}
+			const payload = {
+				id: gmDraft.id || '',
+				name: name,
+				type: gmDraft.type || 'select',
+				url: gmUrlInp.value.trim() || 'https://www.gstatic.com/generate_204',
+				interval: parseInt(gmIntervalInp.value, 10) || 60,
+				tolerance: parseInt(gmTolInp.value, 10) || 50,
+				strategy: gmDraft.strategy || 'consistent-hashing',
+				members: gmDraft.members.slice(),
+				filter_subs: gmDraft.filter_subs.slice(),
+				filter_include: gmFilterIncInp.value.trim(),
+				filter_exclude: gmFilterExcInp.value.trim(),
+				include_all: !!gmDraft.include_all
+			};
+			const r = await api.saveGroup(payload);
+			if (!r || !r.ok) {
+				showToast('保存策略组失败：' + ((r && r.error) || '未知错误'));
+				return;
+			}
+			closeGroupModal();
+			await refreshPoolData();
+			await refreshProfileGroups();
+			if (andReload && state.status.running) {
+				const rr = await api.serviceAction('reload');
+				showToast(rr && rr.ok ? ('策略组「' + name + '」已保存并热重载生效') : '策略组已保存，但热重载失败');
+			} else {
+				showToast('已保存策略组「' + name + '」');
+			}
+		};
+
+		const groupModalBackdrop = el('div', {
+			className: 'cd-modal-backdrop',
+			'aria-hidden': 'true',
+			onClick: (ev) => { if (ev.target === groupModalBackdrop) closeGroupModal(); }
+		}, [
+			el('div', { className: 'cd-modal', role: 'dialog', 'aria-modal': 'true' }, [
+				el('div', { className: 'cd-sheet-head', style: 'margin-bottom:0' }, [
+					gmTitle,
+					el('button', {
+						type: 'button',
+						className: 'cd-btn cd-btn-icon',
+						'aria-label': '关闭策略组编辑器',
+						innerHTML: ICONS.close,
+						onClick: () => closeGroupModal()
+					})
+				]),
+				el('div', { className: 'cd-modal-body' }, [
+					el('div', { className: 'cd-grid-2', style: 'margin-bottom:0' }, [
+						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: '策略组名称' }),
+							gmNameInp
+						]),
+						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: '调度类型' }),
+							gmTypeBtn
+						])
+					]),
+					gmProbeBox,
+					el('div', { className: 'cd-modal-section' }, [
+						el('h4', { className: 'cd-modal-section-title', textContent: '一、精确勾选节点 / 子策略组（按顺序优先）' }),
+						gmSelectedBar,
+						gmSearchInp,
+						gmSourceChips,
+						gmPickGrid
+					]),
+					el('div', { className: 'cd-modal-section' }, [
+						el('h4', { className: 'cd-modal-section-title', textContent: '二、关键词与来源自动筛选（可与精确勾选混用）' }),
+						el('div', { className: 'cd-field-group' }, [
+							el('label', { className: 'cd-field-label', textContent: '限定订阅来源（不选则匹配全部启用订阅）' }),
+							gmFilterSubChips
+						]),
+						el('div', { className: 'cd-grid-2', style: 'margin-bottom:0' }, [
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: '包含关键词 / 正则' }),
+								gmFilterIncInp
+							]),
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: '排除关键词 / 正则' }),
+								gmFilterExcInp
+							])
+						]),
+						el('div', { className: 'cd-row', style: 'padding:6px 0' }, [
+							el('div', { className: 'cd-row-info' }, [
+								el('span', { className: 'cd-row-label', textContent: '收入所选来源全部节点' }),
+								el('span', { className: 'cd-row-hint', textContent: '开启后即使不填包含关键词也会自动纳入所选订阅的所有节点（仍会过滤排除词）' })
+							]),
+							gmIncludeAllSw
+						]),
+						gmPreviewBox
+					])
+				]),
+				el('div', { className: 'cd-modal-foot' }, [
+					el('button', { type: 'button', className: 'cd-btn cd-btn-sand', textContent: '取消', onClick: () => closeGroupModal() }),
+					el('button', { type: 'button', className: 'cd-btn cd-btn-sand', textContent: '仅保存', onClick: () => saveGroupModal(false) }),
+					el('button', { type: 'button', className: 'cd-btn cd-btn-primary', textContent: '保存并热重载', onClick: () => saveGroupModal(true) })
+				])
+			])
+		]);
+
+		closeGroupModal = () => {
+			const wasOpen = groupModalBackdrop.classList.contains('is-open');
+			groupModalBackdrop.classList.remove('is-open');
+			groupModalBackdrop.setAttribute('aria-hidden', 'true');
+			gmDraft = null;
+			if (wasOpen && gmReturnFocus && typeof gmReturnFocus.focus === 'function') gmReturnFocus.focus();
+			gmReturnFocus = null;
+		};
+
+		const openGroupModal = async (existing) => {
+			await refreshPoolData();
+			gmReturnFocus = document.activeElement || null;
+			gmDraft = existing ? {
+				id: existing.id,
+				name: existing.name || '',
+				type: existing.type || 'select',
+				url: existing.url || 'https://www.gstatic.com/generate_204',
+				interval: existing.interval || 60,
+				tolerance: existing.tolerance != null ? existing.tolerance : 50,
+				strategy: existing.strategy || 'consistent-hashing',
+				members: Array.isArray(existing.members) ? existing.members.slice() : [],
+				filter_subs: Array.isArray(existing.filter_subs) ? existing.filter_subs.slice() : [],
+				filter_include: existing.filter_include || '',
+				filter_exclude: existing.filter_exclude || '',
+				include_all: !!existing.include_all
+			} : {
+				id: '',
+				name: '',
+				type: 'select',
+				url: 'https://www.gstatic.com/generate_204',
+				interval: 60,
+				tolerance: 50,
+				strategy: 'consistent-hashing',
+				members: [],
+				filter_subs: [],
+				filter_include: '',
+				filter_exclude: '',
+				include_all: false
+			};
+			gmPickSource = '__all__';
+			gmTitle.textContent = existing ? ('编辑策略组：' + existing.name) : '新建策略组';
+			gmNameInp.value = gmDraft.name;
+			gmTypeSpan.textContent = optionLabel('group_type', gmDraft.type);
+			gmUrlInp.value = gmDraft.url;
+			gmIntervalInp.value = String(gmDraft.interval);
+			gmTolInp.value = String(gmDraft.tolerance);
+			gmStratSpan.textContent = optionLabel('lb_strategy', gmDraft.strategy);
+			gmSearchInp.value = '';
+			gmFilterIncInp.value = gmDraft.filter_include;
+			gmFilterExcInp.value = gmDraft.filter_exclude;
+			gmIncludeAllSw.setAttribute('aria-checked', gmDraft.include_all ? 'true' : 'false');
+			syncGmProbeVisibility();
+			renderGmSourceChips();
+			renderGmSelectedBar();
+			renderGmPickGrid();
+			renderGmPreview();
+			groupModalBackdrop.classList.add('is-open');
+			groupModalBackdrop.setAttribute('aria-hidden', 'false');
+			gmNameInp.focus();
+		};
+
+		const renderCustomGroupsTable = () => {
+			const pool = state.pool || { sources: [], nodes: [], groups: [] };
+			const enabledSources = (pool.sources || []).filter((s) => s.pool_enabled && s.downloaded);
+			const totalNodes = (pool.nodes || []).length;
+			const groups = pool.groups || [];
+			poolSummaryDesc.textContent = '节点池当前已合并 ' + enabledSources.length + ' 个订阅，共 ' + totalNodes + ' 个可用节点。订阅仅用于拉取节点，策略组和分流完全由你自主编排。';
+
+			if (state.profileMode !== 'pool') {
+				poolModeNotice.hidden = false;
+				poolModeNotice.innerHTML = '';
+				poolModeNotice.appendChild(el('span', { textContent: '当前处于「传统单订阅整包模式」，下方自建策略组需切换到「多订阅节点池模式」后生效。' }));
+				poolModeNotice.appendChild(el('button', {
+					type: 'button',
+					className: 'cd-btn cd-btn-primary cd-btn-sm',
+					textContent: '切换为节点池模式',
+					onClick: () => setProfileMode('pool', true)
+				}));
+				shuntApplyModeRow.hidden = false;
+			} else {
+				poolModeNotice.hidden = true;
+				shuntApplyModeRow.hidden = true;
+			}
+
+			customGroupsTbody.innerHTML = '';
+			if (groups.length === 0) {
+				customGroupsTbody.appendChild(el('tr', null, [
+					el('td', { colSpan: '4', textContent: '尚未创建自定义策略组（节点池模式下若未建组，将自动生成一个默认 Proxy 组）。点击右上角「新建策略组」即可自由编排。' })
+				]));
+				return;
+			}
+			const sourceNameMap = {};
+			for (const s of (pool.sources || [])) sourceNameMap[s.id] = s.name;
+
+			groups.forEach((g, idx) => {
+				const filterParts = [];
+				if (g.filter_subs && g.filter_subs.length > 0) {
+					filterParts.push('来源:' + g.filter_subs.map((id) => sourceNameMap[id] || id).join('/'));
+				}
+				if (g.filter_include) filterParts.push('含:' + g.filter_include);
+				if (g.filter_exclude) filterParts.push('排除:' + g.filter_exclude);
+				if (g.include_all) filterParts.push('全部节点');
+				const filterSummary = filterParts.length > 0 ? filterParts.join(' / ') : '仅精确勾选';
+				const previewText = (g.preview || []).join('、');
+
+				customGroupsTbody.appendChild(el('tr', null, [
+					el('td', null, [
+						el('strong', { textContent: g.name }),
+						el('span', { className: 'cd-badge', textContent: GROUP_TYPE_SHORT[g.type] || g.type, style: 'margin-left:8px' }),
+						previewText ? el('div', { className: 'cd-group-preview', textContent: previewText, title: previewText }) : null
+					]),
+					el('td', { className: 'cd-num', textContent: '共 ' + g.total_count + '（手选 ' + g.exact_count + ' / 筛选 ' + g.filter_count + '）' }),
+					el('td', { textContent: filterSummary }),
+					el('td', null, [
+						el('div', { className: 'cd-chip-row' }, [
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-sand cd-btn-sm',
+								textContent: '上移',
+								disabled: idx === 0,
+								onClick: async () => {
+									await api.reorderGroup(g.id, 'up');
+									await refreshPoolData();
+									await refreshProfileGroups();
+								}
+							}),
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-sand cd-btn-sm',
+								textContent: '下移',
+								disabled: idx === groups.length - 1,
+								onClick: async () => {
+									await api.reorderGroup(g.id, 'down');
+									await refreshPoolData();
+									await refreshProfileGroups();
+								}
+							}),
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-sand cd-btn-sm',
+								textContent: '编辑',
+								onClick: () => openGroupModal(g)
+							}),
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-danger cd-btn-sm',
+								textContent: '删除',
+								onClick: async () => {
+									if (!window.confirm('确定要删除策略组「' + g.name + '」吗？')) return;
+									const r = await api.deleteGroup(g.id);
+									if (r && r.ok) {
+										showToast('已删除策略组「' + g.name + '」');
+										await refreshPoolData();
+										await refreshProfileGroups();
+									} else {
+										showToast('删除失败：' + ((r && r.error) || '未知错误'));
+									}
+								}
+							})
+						])
+					])
+				]));
+			});
+		};
+
+		const refreshPoolData = async () => {
+			const res = await api.poolNodes().catch(() => null);
+			if (res) {
+				state.pool = res;
+				if (res.profile_mode) state.profileMode = res.profile_mode;
+				renderCustomGroupsTable();
+				if (typeof renderProfilesTables === 'function') renderProfilesTables();
+				if (refs.excludeNodesTa && Array.isArray(res.exclude_nodes) && !refs.excludeNodesDirty) {
+					refs.excludeNodesTa.value = res.exclude_nodes.join('\n');
+				}
+			}
+		};
+
+		const setProfileMode = async (modeVal, reloadNow) => {
+			uci.set('concord', 'config', 'profile_mode', modeVal);
+			await uci.save();
+			await uci.apply();
+			state.profileMode = modeVal;
+			if (refs.profileModeSpan) refs.profileModeSpan.textContent = optionLabel('profile_mode', modeVal);
+			await refreshPoolData();
+			await refreshProfileGroups();
+			renderProfilesTables();
+			if (reloadNow && state.status.running) {
+				const r = await api.serviceAction('reload');
+				showToast(r && r.ok ? ('已切换至' + optionLabel('profile_mode', modeVal) + '并热重载') : '模式已保存，但热重载失败');
+			} else {
+				showToast('已切换为：' + optionLabel('profile_mode', modeVal));
+			}
+			await refreshStatus(true);
+		};
+
 		// ==================== PANEL 2.5: SHUNT & RULES ====================
 		const toArray = (v) => Array.isArray(v) ? v.filter((x) => x != null && String(x).trim() !== '') : (v ? [String(v)] : []);
 		const linesToArray = (txt) => String(txt || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -1393,13 +2061,59 @@ return view.extend({
 			await refreshStatus();
 		};
 
+		shuntApplyModeRow.appendChild(el('div', { className: 'cd-row-info' }, [
+			el('span', { className: 'cd-row-label', textContent: '规则生效模式' }),
+			el('span', { className: 'cd-row-hint', textContent: '选择插在原订阅规则最前，或完全接管分流规则' })
+		]));
+		shuntApplyModeRow.appendChild(applyModeBtn);
+
 		panels.shunt = el('div', { className: 'cd-panel' + (state.tab === 'shunt' ? ' is-active' : '') }, [
 			el('div', { className: 'cd-card-stack' }, [
 				el('section', { className: 'cd-card' }, [
 					el('div', { className: 'cd-card-head' }, [
 						el('div', null, [
+							el('h2', { className: 'cd-card-title', textContent: '自定义策略组编排' }),
+							poolSummaryDesc
+						]),
+						el('div', { className: 'cd-chip-row' }, [
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-sand cd-btn-sm',
+								textContent: '刷新节点池',
+								onClick: async () => {
+									await refreshPoolData();
+									showToast('节点池已刷新');
+								}
+							}),
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-primary cd-btn-sm',
+								textContent: '新建策略组',
+								onClick: () => openGroupModal(null)
+							})
+						])
+					]),
+					poolModeNotice,
+					el('div', { className: 'cd-table-wrap', style: 'margin-top:12px' }, [
+						el('table', { className: 'cd-table' }, [
+							el('thead', null, [
+								el('tr', null, [
+									el('th', { textContent: '策略组名称与类型' }),
+									el('th', { textContent: '成员规模' }),
+									el('th', { textContent: '筛选条件' }),
+									el('th', { textContent: '操作' })
+								])
+							]),
+							customGroupsTbody
+						])
+					])
+				]),
+
+				el('section', { className: 'cd-card' }, [
+					el('div', { className: 'cd-card-head' }, [
+						el('div', null, [
 							el('h2', { className: 'cd-card-title', textContent: '场景分流策略' }),
-							el('p', { className: 'cd-card-desc', textContent: '按业务类别直接指定出站策略组（自动读取当前配置中的全部策略组，无需手写 YAML）。' })
+							el('p', { className: 'cd-card-desc', textContent: '按业务类别直接指定出站策略组（自动读取自建策略组或当前配置中的全部策略组，无需手写 YAML）。' })
 						])
 					]),
 					el('div', { className: 'cd-list' }, [
@@ -1410,13 +2124,7 @@ return view.extend({
 							]),
 							shuntEnableSw
 						]),
-						el('div', { className: 'cd-row' }, [
-							el('div', { className: 'cd-row-info' }, [
-								el('span', { className: 'cd-row-label', textContent: '规则生效模式' }),
-								el('span', { className: 'cd-row-hint', textContent: '选择插在原订阅规则最前，或完全接管分流规则' })
-							]),
-							applyModeBtn
-						]),
+						shuntApplyModeRow,
 						makeTargetPickerRow('AIGC 智能服务', 'OpenAI / ChatGPT / Claude / Gemini / Perplexity', 'route_aigc'),
 						makeTargetPickerRow('海外流媒体', 'YouTube / Netflix / Disney+ / TikTok', 'route_streaming'),
 						makeTargetPickerRow('Google 与 Play 商店', 'Google / GoogleAPIs / Gstatic / Play', 'route_google'),
@@ -1629,17 +2337,22 @@ return view.extend({
 		};
 
 		const renderProfilesTables = () => {
+			const isPool = state.profileMode === 'pool';
 			const active = state.profiles.active || '';
+			const poolCounts = {};
+			for (const src of ((state.pool && state.pool.sources) || [])) poolCounts[src.id] = src.count;
+			if (refs.subsPoolTh) refs.subsPoolTh.textContent = isPool ? '加入节点池' : '状态';
 			refs.subsTbody.innerHTML = '';
 			const subs = state.profiles.subscriptions || [];
 			if (subs.length === 0) {
 				refs.subsTbody.appendChild(el('tr', null, [
-					el('td', { colSpan: '5', textContent: '暂无远程订阅，可在上方添加（新增订阅默认关闭自动更新，可按订阅独立开关并自选更新时间）。' })
+					el('td', { colSpan: '6', textContent: '暂无远程订阅，可在上方添加（新增订阅默认关闭自动更新，可按订阅独立开关并自选更新时间）。' })
 				]));
 			} else {
 				for (const s of subs) {
 					const key = 'subscription:' + s.id;
-					const isAct = active === key;
+					const isAct = !isPool && active === key;
+					const poolOn = s.pool_enabled !== false;
 					const curCron = s.update_cron || '30 3 * * *';
 					const cronLbl = el('span', { textContent: formatSubCronLabel(curCron) });
 					const cronBtn = el('button', {
@@ -1665,7 +2378,8 @@ return view.extend({
 									url: s.url,
 									user_agent: s.user_agent || 'clash.meta',
 									auto_update: !!s.auto_update,
-									update_cron: nextCron
+									update_cron: nextCron,
+									pool_enabled: poolOn
 								});
 								cronBtn.disabled = false;
 								if (r && r.ok) {
@@ -1693,7 +2407,8 @@ return view.extend({
 								url: s.url,
 								user_agent: s.user_agent || 'clash.meta',
 								auto_update: next,
-								update_cron: s.update_cron || '30 3 * * *'
+								update_cron: s.update_cron || '30 3 * * *',
+								pool_enabled: poolOn
 							});
 							autoSw.disabled = false;
 							if (r && r.ok) {
@@ -1705,13 +2420,49 @@ return view.extend({
 							}
 						}
 					});
+					const poolSw = el('button', {
+						type: 'button',
+						role: 'switch',
+						className: 'cd-switch',
+						'aria-label': '加入节点池 ' + s.name,
+						'aria-checked': poolOn ? 'true' : 'false',
+						onClick: async () => {
+							const next = !(s.pool_enabled !== false);
+							poolSw.disabled = true;
+							const r = await api.saveSubscription({
+								id: s.id,
+								name: s.name,
+								url: s.url,
+								user_agent: s.user_agent || 'clash.meta',
+								auto_update: !!s.auto_update,
+								update_cron: s.update_cron || '30 3 * * *',
+								pool_enabled: next
+							});
+							poolSw.disabled = false;
+							if (r && r.ok) {
+								s.pool_enabled = next;
+								poolSw.setAttribute('aria-checked', next ? 'true' : 'false');
+								showToast((next ? '已将「' : '已移出节点池：「') + s.name + '」（热重载后生效）');
+								await refreshPoolData();
+							} else {
+								showToast('更新节点池开关失败');
+							}
+						}
+					});
+					const nodeCount = poolCounts[s.id];
 					refs.subsTbody.appendChild(el('tr', null, [
 						el('td', null, [
 							el('strong', { textContent: s.name }),
+							isPool && poolOn && s.downloaded && nodeCount != null
+								? el('span', { className: 'cd-badge cd-badge-active', textContent: nodeCount + ' 节点', style: 'margin-left:8px' })
+								: null,
 							isAct ? el('span', { className: 'cd-badge cd-badge-active', textContent: '当前使用', style: 'margin-left:8px' }) : null
 						]),
 						el('td', { className: 'cd-num', textContent: s.downloaded ? fmtBytes(s.size) : '未拉取' }),
 						el('td', { className: 'cd-num', textContent: s.updated_at || '从未更新' }),
+						el('td', null, [
+							isPool ? poolSw : el('span', { className: 'cd-field-hint', textContent: isAct ? '单订阅启用' : '备用' })
+						]),
 						el('td', null, [
 							el('div', { className: 'cd-sub-schedule' }, [autoSw, cronBtn])
 						]),
@@ -1726,15 +2477,16 @@ return view.extend({
 										const r = await api.updateSubscription(s.id);
 										showToast(r && r.ok ? '订阅更新成功' : '订阅拉取失败');
 										await refreshProfiles();
+										await refreshPoolData();
 									}
 								}),
-								el('button', {
+								!isPool ? el('button', {
 									type: 'button',
 									className: 'cd-btn cd-btn-primary cd-btn-sm',
 									textContent: isAct ? '已选定' : '启用',
 									disabled: isAct,
 									onClick: () => activateProfile(key)
-								}),
+								}) : null,
 								el('button', {
 									type: 'button',
 									className: 'cd-btn cd-btn-sand cd-btn-sm',
@@ -1757,6 +2509,7 @@ return view.extend({
 										if (r && r.ok) {
 											showToast('已删除订阅 ' + s.name);
 											await refreshProfiles();
+											await refreshPoolData();
 										} else {
 											showToast('删除失败：' + ((r && r.error) || '删除失败'));
 										}
@@ -1833,14 +2586,95 @@ return view.extend({
 		};
 
 		const newLocalName = el('input', { type: 'text', className: 'cd-input cd-input-compact', placeholder: '新建文件名，如 local.yaml' });
+		refs.profileModeSpan = el('span', { textContent: optionLabel('profile_mode', state.profileMode) });
+		const profileModeBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => openPicker('配置构建模式', PICKER_OPTIONS.profile_mode, state.profileMode, (v) => setProfileMode(v, false))
+		}, [refs.profileModeSpan, el('span', { innerHTML: ICONS.chevron })]);
+
+		refs.excludeNodesDirty = false;
+		refs.excludeNodesTa = el('textarea', {
+			className: 'cd-textarea cd-textarea-sm',
+			spellcheck: 'false',
+			placeholder: '每行一个全局屏蔽的节点关键词（不区分大小写），例如：\n剩余流量\n套餐到期\n距离下次重置',
+			value: toArray(uci.get('concord', 'shunt', 'exclude_nodes')).join('\n'),
+			onInput: () => { refs.excludeNodesDirty = true; }
+		});
+		refs.subsPoolTh = el('th', { textContent: state.profileMode === 'pool' ? '加入节点池' : '状态' });
 
 		panels.profiles = el('div', { className: 'cd-panel' + (state.tab === 'profiles' ? ' is-active' : '') }, [
 			el('div', { className: 'cd-card-stack' }, [
 				el('section', { className: 'cd-card' }, [
 					el('div', { className: 'cd-card-head' }, [
 						el('div', null, [
+							el('h2', { className: 'cd-card-title', textContent: '节点池模式与全局节点屏蔽' }),
+							el('p', { className: 'cd-card-desc', textContent: '切换为「多订阅节点池模式」后，订阅只负责拉取节点，可在「分流规则」页自由新建策略组并混编多订阅。' })
+						])
+					]),
+					el('div', { className: 'cd-list' }, [
+						el('div', { className: 'cd-row' }, [
+							el('div', { className: 'cd-row-info' }, [
+								el('span', { className: 'cd-row-label', textContent: '配置构建模式' }),
+								el('span', { className: 'cd-row-hint', textContent: '支持在多订阅节点池（类 PassWall / daed）与传统单订阅模式之间随时切换' })
+							]),
+							el('div', { className: 'cd-chip-row' }, [
+								profileModeBtn,
+								el('button', {
+									type: 'button',
+									className: 'cd-btn cd-btn-primary cd-btn-sm',
+									textContent: '热重载生效',
+									onClick: async () => {
+										const r = await api.serviceAction('reload');
+										showToast(r && r.ok ? '已重新合成并热重载生效' : '热重载失败，请查看日志');
+										await refreshStatus(true);
+									}
+								})
+							])
+						])
+					]),
+					el('div', { className: 'cd-field-group', style: 'margin-top:12px' }, [
+						el('label', { className: 'cd-field-label', textContent: '全局节点排除关键词（订阅自动更新后持久生效）' }),
+						refs.excludeNodesTa
+					]),
+					el('div', { className: 'cd-actions-bar' }, [
+						el('button', {
+							type: 'button',
+							className: 'cd-btn cd-btn-sand cd-btn-sm',
+							textContent: '保存排除列表',
+							onClick: async () => {
+								const list = linesToArray(refs.excludeNodesTa.value);
+								uci.set('concord', 'shunt', 'exclude_nodes', list);
+								await uci.save();
+								await uci.apply();
+								refs.excludeNodesDirty = false;
+								await refreshPoolData();
+								showToast('已保存全局排除关键词（共 ' + list.length + ' 条）');
+							}
+						}),
+						el('button', {
+							type: 'button',
+							className: 'cd-btn cd-btn-primary cd-btn-sm',
+							textContent: '保存并热重载',
+							onClick: async () => {
+								const list = linesToArray(refs.excludeNodesTa.value);
+								uci.set('concord', 'shunt', 'exclude_nodes', list);
+								await uci.save();
+								await uci.apply();
+								refs.excludeNodesDirty = false;
+								await refreshPoolData();
+								const r = await api.serviceAction('reload');
+								showToast(r && r.ok ? '排除列表已生效并热重载' : '已保存，但热重载失败');
+							}
+						})
+					])
+				]),
+
+				el('section', { className: 'cd-card' }, [
+					el('div', { className: 'cd-card-head' }, [
+						el('div', null, [
 							el('h2', { className: 'cd-card-title', textContent: '订阅管理' }),
-							el('p', { className: 'cd-card-desc', textContent: '新增订阅默认关闭自动更新以兼容限时链接；每条订阅均可独立开关定时更新并自选更新时间。' })
+							el('p', { className: 'cd-card-desc', textContent: '新增订阅默认关闭自动更新以兼容限时链接；每条订阅均可独立开关定时更新、自选更新时间并控制是否加入节点池。' })
 						])
 					]),
 					el('div', { className: 'cd-form-inline' }, [
@@ -1862,13 +2696,15 @@ return view.extend({
 									name: name,
 									url: url,
 									user_agent: refs.subUaInput.value.trim() || 'clash.meta',
-									auto_update: false
+									auto_update: false,
+									pool_enabled: true
 								});
 								if (r && r.ok) {
 									refs.subNameInput.value = '';
 									refs.subUrlInput.value = '';
 									showToast('已添加订阅 ' + name);
 									await refreshProfiles();
+									await refreshPoolData();
 								} else {
 									showToast('添加订阅失败：' + ((r && r.error) || '未知错误'));
 								}
@@ -1882,6 +2718,7 @@ return view.extend({
 									el('th', { textContent: '订阅名称' }),
 									el('th', { textContent: '大小' }),
 									el('th', { textContent: '上次更新' }),
+									refs.subsPoolTh,
 									el('th', { textContent: '定时更新计划' }),
 									el('th', { textContent: '操作' })
 								])
@@ -2362,7 +3199,9 @@ return view.extend({
 			refs.statHijack.textContent = st.core_only
 				? 'Core-Only'
 				: ('TCP ' + (st.tcp_mode || 'redirect') + ' / UDP ' + (st.udp_mode || 'tproxy'));
-			refs.statProfile.textContent = st.profile ? ('配置 ' + st.profile) : '尚未选定配置文件';
+			refs.statProfile.textContent = (st.profile_mode === 'pool')
+				? '多订阅节点池（自建策略组）'
+				: (st.profile ? ('配置 ' + st.profile) : '尚未选定配置文件');
 
 			if (st.passwall_active && !st.core_only) {
 				refs.conflictBanner.hidden = false;
@@ -2405,12 +3244,14 @@ return view.extend({
 		root.appendChild(navDock);
 		root.appendChild(refs.conflictBanner);
 		for (const t of TABS) root.appendChild(panels[t.id]);
+		root.appendChild(groupModalBackdrop);
 		root.appendChild(sheetBackdrop);
 		root.appendChild(toast);
 
 		// Hydrate initial view in-place
 		syncModeUi(draft.mode);
 		applyStatusToDom(initialStatus);
+		renderCustomGroupsTable();
 		renderProfilesTables();
 		loadIntoEditor('mixin', '', 'mixin.yaml');
 		if (state.tab === 'proxies') {

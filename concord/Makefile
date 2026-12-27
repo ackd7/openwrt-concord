@@ -45,6 +45,7 @@ define Package/concord/install
 	$(INSTALL_DATA) $(CURDIR)/files/nftables/china_ip6.nft $(1)/etc/concord/nftables/china_ip6.nft
 
 	$(INSTALL_BIN) $(CURDIR)/files/ucode/include.uc $(1)/etc/concord/ucode/include.uc
+	$(INSTALL_BIN) $(CURDIR)/files/ucode/pool.uc $(1)/etc/concord/ucode/pool.uc
 	$(INSTALL_BIN) $(CURDIR)/files/ucode/mixin.uc $(1)/etc/concord/ucode/mixin.uc
 	$(INSTALL_BIN) $(CURDIR)/files/ucode/hijack.ut $(1)/etc/concord/ucode/hijack.ut
 

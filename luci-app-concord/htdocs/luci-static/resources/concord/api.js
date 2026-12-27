@@ -56,7 +56,7 @@ const callDeleteProfile = rpc.declare({
 const callSaveSubscription = rpc.declare({
 	object: 'luci.concord',
 	method: 'save_subscription',
-	params: ['id', 'name', 'url', 'user_agent', 'auto_update', 'update_cron']
+	params: ['id', 'name', 'url', 'user_agent', 'auto_update', 'update_cron', 'pool_enabled']
 });
 
 const callDeleteSubscription = rpc.declare({
@@ -80,6 +80,29 @@ const callUpdateGeodata = rpc.declare({
 const callProfileGroups = rpc.declare({
 	object: 'luci.concord',
 	method: 'profile_groups'
+});
+
+const callPoolNodes = rpc.declare({
+	object: 'luci.concord',
+	method: 'pool_nodes'
+});
+
+const callSaveGroup = rpc.declare({
+	object: 'luci.concord',
+	method: 'save_group',
+	params: ['id', 'name', 'type', 'url', 'interval', 'tolerance', 'strategy', 'members', 'filter_subs', 'filter_include', 'filter_exclude', 'include_all']
+});
+
+const callDeleteGroup = rpc.declare({
+	object: 'luci.concord',
+	method: 'delete_group',
+	params: ['id']
+});
+
+const callReorderGroup = rpc.declare({
+	object: 'luci.concord',
+	method: 'reorder_group',
+	params: ['id', 'direction']
 });
 
 const callClashApi = rpc.declare({
@@ -151,12 +174,30 @@ return baseclass.extend({
 		sub.url || '',
 		sub.user_agent || 'clash.meta',
 		!!sub.auto_update,
-		sub.update_cron || ''
+		sub.update_cron || '',
+		sub.pool_enabled !== false
 	),
 	deleteSubscription: (id) => callDeleteSubscription(id),
 	updateSubscription: (id) => callUpdateSubscription(id),
 	updateGeodata: (target) => callUpdateGeodata(target || 'all'),
 	profileGroups: () => callProfileGroups(),
+	poolNodes: () => callPoolNodes(),
+	saveGroup: (g) => callSaveGroup(
+		g.id || '',
+		g.name || '',
+		g.type || 'select',
+		g.url || 'https://www.gstatic.com/generate_204',
+		g.interval || 60,
+		g.tolerance != null ? g.tolerance : 50,
+		g.strategy || 'consistent-hashing',
+		Array.isArray(g.members) ? g.members : [],
+		Array.isArray(g.filter_subs) ? g.filter_subs : [],
+		g.filter_include || '',
+		g.filter_exclude || '',
+		!!g.include_all
+	),
+	deleteGroup: (id) => callDeleteGroup(id),
+	reorderGroup: (id, direction) => callReorderGroup(id, direction),
 	clashApi: (method, path, query, body) => callClashApi(method || 'GET', path || '/', query || '', body || ''),
 	logs: (lines) => callLogs(lines || 200),
 	clearLogs: () => callClearLogs(),
