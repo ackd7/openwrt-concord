@@ -5,6 +5,7 @@
 
 import { access, readfile, stat } from 'fs';
 import { uci_bool, uci_int, uci_array, yaml_quote } from '/etc/concord/ucode/include.uc';
+import { load_tsubasa_tunnels } from '/etc/concord/ucode/tsubasa_render.uc';
 
 const SUBS_DIR = '/etc/concord/subscriptions';
 const PROFILES_DIR = '/etc/concord/profiles';
@@ -554,6 +555,44 @@ export function collect_pool_nodes(uci, includeYaml) {
 			pool_enabled: true,
 			downloaded: downloaded,
 			count: count
+		});
+	}
+
+	// Inject enabled Tsubasa yamabiko_socks tunnels as native local socks5 nodes
+	const tsubasaTunnels = load_tsubasa_tunnels(uci);
+	let tsubasaCount = 0;
+	for (let i = 0; i < length(tsubasaTunnels); i++) {
+		const t = tsubasaTunnels[i];
+		if (!t.enabled || t.mode != 'yamabiko_socks' || length(t.server) == 0) continue;
+		const pref = `[Tsubasa] ${t.name}`;
+		if (matchesGlobalExclude(t.name, pref, excludePatterns)) continue;
+		const finalName = makeUniqueName('Tsubasa', t.name, usedNames);
+		push(allNodes, {
+			name: finalName,
+			raw_name: t.name,
+			type: 'socks5',
+			server: '127.0.0.1',
+			port: '' + t.listen_port,
+			source_id: 'tsubasa',
+			source_name: 'Tsubasa',
+			yaml_lines: includeYaml ? [
+				`  - name: ${yaml_quote(finalName)}`,
+				'    type: socks5',
+				'    server: "127.0.0.1"',
+				`    port: ${t.listen_port}`,
+				`    udp: ${t.streams_udp ? 'true' : 'false'}`
+			] : null
+		});
+		tsubasaCount++;
+	}
+	if (tsubasaCount > 0) {
+		push(sources, {
+			id: 'tsubasa',
+			kind: 'tsubasa',
+			name: 'Tsubasa',
+			pool_enabled: true,
+			downloaded: true,
+			count: tsubasaCount
 		});
 	}
 

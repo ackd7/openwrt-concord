@@ -6,6 +6,7 @@
 	import { connect } from 'ubus';
 	import { access } from 'fs';
 	import { uci_bool, uci_int, uci_array } from '/etc/concord/ucode/include.uc';
+	import { collect_tsubasa_bypass } from '/etc/concord/ucode/tsubasa_render.uc';
 
 	const uci = cursor();
 	const ubus = connect();
@@ -143,6 +144,10 @@
 	const reserved_ip = filter(uci_array(uci.get('concord', 'proxy', 'reserved_ip')), valid_ipv4_cidr);
 	const reserved_ip6 = filter(uci_array(uci.get('concord', 'proxy', 'reserved_ip6')), valid_ipv6_cidr);
 
+	const tsubasa_bypass = collect_tsubasa_bypass(uci);
+	const tsubasa_ips4 = filter(tsubasa_bypass.ips4 || [], valid_ipv4_cidr);
+	const tsubasa_ips6 = filter(tsubasa_bypass.ips6 || [], valid_ipv6_cidr);
+
 	function valid_mark(v, def) {
 		const s = '' + (v ?? '');
 		if (match(s, /^0[xX][0-9A-Fa-f]{1,8}$/) || match(s, /^[0-9]{1,10}$/)) return s;
@@ -245,6 +250,24 @@ table inet concord {
 	set bypass_udp_ports {
 		type inet_service
 		elements = { {{ join(', ', bypass_udp_ports) }} }
+	}
+	{% endif %}
+
+	{% if (length(tsubasa_ips4) > 0): %}
+	set tsubasa_bypass_ip {
+		type ipv4_addr
+		flags interval
+		auto-merge
+		elements = { {{ join(', ', tsubasa_ips4) }} }
+	}
+	{% endif %}
+
+	{% if (length(tsubasa_ips6) > 0): %}
+	set tsubasa_bypass_ip6 {
+		type ipv6_addr
+		flags interval
+		auto-merge
+		elements = { {{ join(', ', tsubasa_ips6) }} }
 	}
 	{% endif %}
 
@@ -419,6 +442,7 @@ table inet concord {
 	chain nat_output {
 		type nat hook output priority filter; policy accept;
 		meta mark == {{ routing_mark_hex }} return
+		meta skgid 65534 return
 		{% if (length(dns_nfproto) > 0): %}
 		fib daddr type local meta nfproto @dns_nfproto meta l4proto { tcp, udp } th dport 53 counter redirect to :{{ dns_port }}
 		{% endif %}
@@ -435,6 +459,12 @@ table inet concord {
 		ct direction reply return
 		ip daddr @reserved_ip {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
 		ip6 daddr @reserved_ip6 {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
+		{% if (length(tsubasa_ips4) > 0): %}
+		ip daddr @tsubasa_bypass_ip return
+		{% endif %}
+		{% if (length(tsubasa_ips6) > 0): %}
+		ip6 daddr @tsubasa_bypass_ip6 return
+		{% endif %}
 		{% if (has_cn4): %}
 		ip daddr @china_ip counter return
 		{% endif %}
@@ -457,6 +487,7 @@ table inet concord {
 	chain mangle_output {
 		type route hook output priority mangle; policy accept;
 		meta mark == {{ routing_mark_hex }} return
+		meta skgid 65534 return
 		{% if (mangle_tcp && mangle_udp): %}
 		meta l4proto != { tcp, udp } return
 		{% elif (mangle_tcp): %}
@@ -472,6 +503,12 @@ table inet concord {
 		{% endif %}
 		ip daddr @reserved_ip {% if (length(fake_ip_range) > 0): %} ip daddr != {{ fake_ip_range }} {% endif %} return
 		ip6 daddr @reserved_ip6 {% if (length(fake_ip6_range) > 0): %} ip6 daddr != {{ fake_ip6_range }} {% endif %} return
+		{% if (length(tsubasa_ips4) > 0): %}
+		ip daddr @tsubasa_bypass_ip return
+		{% endif %}
+		{% if (length(tsubasa_ips6) > 0): %}
+		ip6 daddr @tsubasa_bypass_ip6 return
+		{% endif %}
 		{% if (has_cn4): %}
 		ip daddr @china_ip counter return
 		{% endif %}

@@ -7,6 +7,7 @@ import { access, lsdir, readfile, writefile, unlink, popen, stat, statvfs } from
 import { cursor } from 'uci';
 import { shellquote, get_process_rss_kb, read_tail, uci_bool, uci_array } from '/etc/concord/ucode/include.uc';
 import { collect_pool_nodes, load_custom_groups, resolve_all_groups } from '/etc/concord/ucode/pool.uc';
+import { load_tsubasa_tunnels, parse_tsubasa_link } from '/etc/concord/ucode/tsubasa_render.uc';
 
 const PROFILES_DIR = '/etc/concord/profiles';
 const SUBS_DIR = '/etc/concord/subscriptions';
@@ -60,6 +61,98 @@ let cached_target = null;
 let cached_app_version = null;
 let cached_core_ver_key = '';
 let cached_core_ver = '';
+const cached_tsubasa_ver = {};
+
+function get_tsubasa_bin_info(uci, kind) {
+	const storage = uci.get('concord', 'tsubasa', 'bin_storage') || 'tmpfs';
+	let bin = '';
+	if (kind == 'yamabiko') {
+		bin = uci.get('concord', 'tsubasa', 'yamabiko_path') || '';
+		if (!bin) bin = storage == 'persistent' ? '/usr/bin/yamabiko' : '/tmp/concord/yamabiko';
+	} else {
+		bin = uci.get('concord', 'tsubasa', 'client_path') || '';
+		if (!bin) bin = storage == 'persistent' ? '/usr/bin/tsubasa-client' : '/tmp/concord/tsubasa-client';
+	}
+	const st = access(bin, 'x') ? stat(bin) : null;
+	let installed = 0;
+	let size_kb = 0;
+	let ver = '';
+	if (st && st.type == 'file') {
+		installed = 1;
+		size_kb = int(((st.size || 0) + 1023) / 1024);
+		const key = `${bin}|${st.mtime || 0}|${st.size || 0}`;
+		if (cached_tsubasa_ver[kind] && cached_tsubasa_ver[kind].key == key) {
+			ver = cached_tsubasa_ver[kind].ver;
+		} else {
+			const p = popen(`${shellquote(bin)} -version </dev/null 2>&1`);
+			if (p) {
+				const raw = trim(p.read('all') || '');
+				p.close();
+				ver = trim(split(replace(raw, /\r\n/g, '\n'), '\n')[0] || '');
+			}
+			cached_tsubasa_ver[kind] = { key: key, ver: ver };
+		}
+	}
+	return {
+		installed: installed,
+		path: bin,
+		version: ver,
+		size_kb: size_kb
+	};
+}
+
+function get_tsubasa_proc_info(tid) {
+	const pf = `/var/run/concord/tsubasa/${tid}.pid`;
+	if (!access(pf, 'r')) return { running: false, pid: 0, rss_kb: 0 };
+	const raw = trim(readfile(pf) || '');
+	if (!match(raw, /^[0-9]+$/)) return { running: false, pid: 0, rss_kb: 0 };
+	const pid = int(raw);
+	if (pid <= 0 || !access(`/proc/${pid}/cmdline`, 'r')) return { running: false, pid: 0, rss_kb: 0 };
+	const cmdline = readfile(`/proc/${pid}/cmdline`) || '';
+	if (index(cmdline, 'yamabiko') < 0 && index(cmdline, 'tsubasa') < 0) return { running: false, pid: 0, rss_kb: 0 };
+	return { running: true, pid: pid, rss_kb: get_process_rss_kb(pid) };
+}
+
+function build_tsubasa_status(uci) {
+	const c = uci || cursor();
+	if (!uci) c.load('concord');
+	const tunnels = load_tsubasa_tunnels(c);
+	const outTunnels = [];
+	for (let i = 0; i < length(tunnels); i++) {
+		const t = tunnels[i];
+		const proc = get_tsubasa_proc_info(t.id);
+		push(outTunnels, {
+			id: t.id,
+			enabled: t.enabled,
+			name: t.name,
+			mode: t.mode,
+			server: t.server,
+			listen_port: t.listen_port,
+			tun_addr: t.tun_addr,
+			transport: t.transport,
+			look: t.look,
+			look_name: t.look_name,
+			obfs: t.obfs,
+			obfs_prefix: t.obfs_prefix,
+			fec: t.fec,
+			paths: t.paths,
+			streams_tcp: t.streams_tcp,
+			streams_udp: t.streams_udp,
+			extra_ips: t.extra_ips,
+			has_password: length(t.password) > 0,
+			running: proc.running,
+			pid: proc.pid,
+			rss_kb: proc.rss_kb
+		});
+	}
+	return {
+		bin_storage: c.get('concord', 'tsubasa', 'bin_storage') || 'tmpfs',
+		auto_download: uci_bool(c.get('concord', 'tsubasa', 'auto_download'), true),
+		yamabiko: get_tsubasa_bin_info(c, 'yamabiko'),
+		client: get_tsubasa_bin_info(c, 'client'),
+		tunnels: outTunnels
+	};
+}
 
 function detect_target_cached() {
 	if (cached_target != null) return cached_target;
@@ -816,6 +909,245 @@ const methods = {
 			p.close();
 			writefile(DEBUG_LOG, report);
 			return { ok: true, report: report };
+		}
+	},
+
+	tsubasa_status: {
+		call: function() {
+			return build_tsubasa_status();
+		}
+	},
+
+	save_tsubasa_settings: {
+		args: { bin_storage: 'tmpfs', auto_download: true },
+		call: function(req) {
+			const storage = req.args?.bin_storage == 'persistent' ? 'persistent' : 'tmpfs';
+			const uci = cursor();
+			uci.load('concord');
+			uci.set('concord', 'tsubasa', 'tsubasa_settings');
+			uci.set('concord', 'tsubasa', 'bin_storage', storage);
+			uci.set('concord', 'tsubasa', 'yamabiko_path', storage == 'persistent' ? '/usr/bin/yamabiko' : '/tmp/concord/yamabiko');
+			uci.set('concord', 'tsubasa', 'client_path', storage == 'persistent' ? '/usr/bin/tsubasa-client' : '/tmp/concord/tsubasa-client');
+			uci.set('concord', 'tsubasa', 'auto_download', req.args?.auto_download !== false ? '1' : '0');
+			uci.commit('concord');
+			delete cached_tsubasa_ver.yamabiko;
+			delete cached_tsubasa_ver.client;
+			return { ok: true, status: build_tsubasa_status(uci) };
+		}
+	},
+
+	tsubasa_download: {
+		args: { kind: 'yamabiko', url: '' },
+		call: function(req) {
+			const kind = req.args?.kind == 'client' ? 'client' : 'yamabiko';
+			const customUrl = trim('' + (req.args?.url ?? ''));
+			let cmd = `/etc/concord/scripts/tsubasa_manager.sh download ${shellquote(kind)}`;
+			if (length(customUrl) > 0) cmd += ' ' + shellquote(customUrl);
+			cmd += ' 2>&1';
+			const p = popen(cmd);
+			if (!p) return { ok: false, output: '无法启动下载程序' };
+			const out = trim(p.read('all') || '');
+			const rc = p.close();
+			delete cached_tsubasa_ver[kind];
+			return { ok: rc == 0, output: out, status: build_tsubasa_status() };
+		}
+	},
+
+	tsubasa_install_uploaded: {
+		args: { kind: 'yamabiko', filename: '' },
+		call: function(req) {
+			const kind = req.args?.kind == 'client' ? 'client' : 'yamabiko';
+			const uploadPath = '/tmp/concord-upload.bin';
+			if (!access(uploadPath, 'r')) {
+				return { ok: false, output: '未找到已上传的文件，请重新上传' };
+			}
+			const rawName = '' + (req.args?.filename || kind);
+			const cleanName = replace(rawName, /[^A-Za-z0-9._-]/g, '_') || kind;
+			const cmd = `/etc/concord/scripts/tsubasa_manager.sh install_local ${shellquote(uploadPath)} ${shellquote(kind)} ${shellquote(cleanName)} 2>&1`;
+			const p = popen(cmd);
+			if (!p) {
+				unlink(uploadPath);
+				return { ok: false, output: '无法启动安装程序' };
+			}
+			const out = trim(p.read('all') || '');
+			const rc = p.close();
+			unlink(uploadPath);
+			delete cached_tsubasa_ver[kind];
+			return { ok: rc == 0, output: out, status: build_tsubasa_status() };
+		}
+	},
+
+	tsubasa_parse_link: {
+		args: { link: '' },
+		call: function(req) {
+			const parsed = parse_tsubasa_link(req.args?.link || '');
+			if (!parsed || length(parsed.server) == 0) {
+				return { ok: false, error: '无效的 tsubasa:// 分享链接' };
+			}
+			return { ok: true, parsed: parsed };
+		}
+	},
+
+	save_tsubasa: {
+		args: {
+			id: '',
+			enabled: true,
+			name: '',
+			mode: 'yamabiko_socks',
+			link: '',
+			server: '',
+			password: '',
+			listen_port: 10801,
+			tun_addr: '10.9.0.2/24',
+			transport: 'udp',
+			look: '',
+			look_name: '',
+			obfs: true,
+			obfs_prefix: '',
+			fec: true,
+			paths: 4,
+			streams_tcp: true,
+			streams_udp: false,
+			extra_ips: ''
+		},
+		call: function(req) {
+			const uci = cursor();
+			uci.load('concord');
+			const a = req.args || {};
+			const linkStr = trim('' + (a.link ?? ''));
+			const parsed = length(linkStr) > 0 ? parse_tsubasa_link(linkStr) : null;
+
+			const tname = trim('' + (a.name ?? '')) || (parsed && length(parsed.name) > 0 ? parsed.name : '');
+			if (length(tname) == 0 || length(tname) > 64 || match(tname, /[\r\n\t]/)) {
+				return { ok: false, error: '隧道名称不能为空且不能包含换行符（最多 64 字符）' };
+			}
+			const server = trim('' + (a.server ?? '')) || (parsed ? parsed.server : '');
+			let serverValid = length(server) > 0 && length(server) <= 512;
+			if (serverValid) {
+				for (let i = 0; i < length(server); i++) {
+					const ch = substr(server, i, 1);
+					if (index('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.:,[]_-', ch) < 0) {
+						serverValid = false;
+						break;
+					}
+				}
+			}
+			if (!serverValid) {
+				return { ok: false, error: '远端服务器地址格式无效（例如 1.2.3.4:15300 或 host:15300-15363）' };
+			}
+			const mode = a.mode == 'udp_tunnel' ? 'udp_tunnel' : 'yamabiko_socks';
+			const port = int(a.listen_port) || 10801;
+			if (port < 1024 || port > 65535) {
+				return { ok: false, error: '本地监听端口需在 1024 - 65535 之间' };
+			}
+			const transport = index(['udp', 'faketcp', 'faketcp-auto'], a.transport) >= 0
+				? a.transport
+				: (parsed && index(['udp', 'faketcp', 'faketcp-auto'], parsed.transport) >= 0 ? parsed.transport : 'udp');
+			const look = index(['', 'quic', 'tls'], '' + (a.look ?? '')) >= 0 ? ('' + (a.look ?? '')) : '';
+			const lookName = trim('' + (a.look_name ?? ''));
+			if (length(lookName) > 0 && !match(lookName, /^[A-Za-z0-9._-]+$/)) {
+				return { ok: false, error: '伪装 SNI 域名格式无效' };
+			}
+			const tunAddr = trim('' + (a.tun_addr ?? '')) || '10.9.0.2/24';
+			if (!match(tunAddr, /^[0-9.\/]+$/)) {
+				return { ok: false, error: '隧道内部地址格式无效（例如 10.9.0.2/24）' };
+			}
+			const obfsPrefix = index(['', 'tls', 'none'], '' + (a.obfs_prefix ?? '')) >= 0 ? ('' + (a.obfs_prefix ?? '')) : '';
+			const paths = max(1, min(8, int(a.paths) || 4));
+			const extraIps = replace(trim('' + (a.extra_ips ?? '')), /[\r\n\t]+/g, ' ');
+			if (length(extraIps) > 0 && !match(extraIps, /^[A-Za-z0-9.:,\/ _-]+$/)) {
+				return { ok: false, error: '附加直连放行地址包含非法字符' };
+			}
+
+			let tid = safe_name(a.id);
+			let existingPw = '';
+			if (!tid) {
+				tid = new_section_id(uci, 'tsub_');
+				if (!tid) return { ok: false, error: '无法生成隧道 ID' };
+			} else {
+				const sec = uci.get_all('concord', tid);
+				if (sec != null && sec['.type'] != 'tsubasa') {
+					return { ok: false, error: '目标 section 不是 Tsubasa 隧道' };
+				}
+				if (sec != null) existingPw = '' + (sec.password || '');
+			}
+
+			// Check local port conflict against Concord core ports and other tunnels
+			const corePorts = [
+				int(uci.get('concord', 'core', 'mixed_port')) || 7890,
+				int(uci.get('concord', 'core', 'redir_port')) || 7892,
+				int(uci.get('concord', 'core', 'tproxy_port')) || 7893,
+				int(uci.get('concord', 'core', 'dns_port')) || 1053
+			];
+			if (index(corePorts, port) >= 0) {
+				return { ok: false, error: `本地端口 ${port} 与 Concord 核心端口冲突` };
+			}
+			let portDup = '';
+			uci.foreach('concord', 'tsubasa', (s) => {
+				if (s['.name'] != tid && (int(s.listen_port) || 10801) == port) {
+					portDup = s.name || s['.name'];
+				}
+			});
+			if (length(portDup) > 0) {
+				return { ok: false, error: `本地端口 ${port} 已被隧道「${portDup}」占用` };
+			}
+
+			const pwInput = '' + (a.password ?? '');
+			const finalPw = length(pwInput) > 0 ? pwInput : (parsed && length(parsed.password) > 0 ? parsed.password : existingPw);
+			if (match(finalPw, /[\r\n]/)) {
+				return { ok: false, error: '密码不能包含换行符' };
+			}
+
+			uci.set('concord', tid, 'tsubasa');
+			uci.set('concord', tid, 'enabled', a.enabled !== false ? '1' : '0');
+			uci.set('concord', tid, 'name', tname);
+			uci.set('concord', tid, 'mode', mode);
+			uci.set('concord', tid, 'server', server);
+			uci.set('concord', tid, 'password', finalPw);
+			uci.set('concord', tid, 'listen_port', '' + port);
+			uci.set('concord', tid, 'tun_addr', tunAddr);
+			uci.set('concord', tid, 'transport', transport);
+			uci.set('concord', tid, 'look', look);
+			uci.set('concord', tid, 'look_name', lookName);
+			uci.set('concord', tid, 'obfs', a.obfs !== false ? '1' : '0');
+			uci.set('concord', tid, 'obfs_prefix', obfsPrefix);
+			uci.set('concord', tid, 'fec', a.fec !== false ? '1' : '0');
+			uci.set('concord', tid, 'paths', '' + paths);
+			uci.set('concord', tid, 'streams_tcp', a.streams_tcp !== false ? '1' : '0');
+			uci.set('concord', tid, 'streams_udp', a.streams_udp ? '1' : '0');
+			uci.set('concord', tid, 'extra_ips', extraIps);
+			uci.delete('concord', tid, 'link');
+			uci.commit('concord');
+			return { ok: true, id: tid, status: build_tsubasa_status(uci) };
+		}
+	},
+
+	delete_tsubasa: {
+		args: { id: '' },
+		call: function(req) {
+			const tid = safe_name(req.args?.id);
+			if (!tid) return { ok: false, error: 'invalid id' };
+			const uci = cursor();
+			uci.load('concord');
+			const sec = uci.get_all('concord', tid);
+			if (sec == null || sec['.type'] != 'tsubasa') {
+				return { ok: false, error: 'tunnel not found' };
+			}
+			uci.delete('concord', tid);
+			uci.commit('concord');
+			unlink(`/var/log/concord/tsubasa_${tid}.log`);
+			return { ok: true, status: build_tsubasa_status(uci) };
+		}
+	},
+
+	tsubasa_log: {
+		args: { id: '', lines: 150 },
+		call: function(req) {
+			const tid = safe_name(req.args?.id);
+			if (!tid) return { ok: false, error: 'invalid id' };
+			const n = min(1000, max(20, int(req.args?.lines) || 150));
+			const lf = `/var/log/concord/tsubasa_${tid}.log`;
+			return { ok: true, log: access(lf, 'r') ? read_tail(lf, n) : '' };
 		}
 	}
 };

@@ -45,12 +45,14 @@ define Package/concord/install
 	$(INSTALL_DATA) $(CURDIR)/files/nftables/china_ip6.nft $(1)/etc/concord/nftables/china_ip6.nft
 
 	$(INSTALL_BIN) $(CURDIR)/files/ucode/include.uc $(1)/etc/concord/ucode/include.uc
+	$(INSTALL_BIN) $(CURDIR)/files/ucode/tsubasa_render.uc $(1)/etc/concord/ucode/tsubasa_render.uc
 	$(INSTALL_BIN) $(CURDIR)/files/ucode/pool.uc $(1)/etc/concord/ucode/pool.uc
 	$(INSTALL_BIN) $(CURDIR)/files/ucode/mixin.uc $(1)/etc/concord/ucode/mixin.uc
 	$(INSTALL_BIN) $(CURDIR)/files/ucode/hijack.ut $(1)/etc/concord/ucode/hijack.ut
 
 	$(INSTALL_BIN) $(CURDIR)/files/scripts/include.sh $(1)/etc/concord/scripts/include.sh
 	$(INSTALL_BIN) $(CURDIR)/files/scripts/core_manager.sh $(1)/etc/concord/scripts/core_manager.sh
+	$(INSTALL_BIN) $(CURDIR)/files/scripts/tsubasa_manager.sh $(1)/etc/concord/scripts/tsubasa_manager.sh
 	$(INSTALL_BIN) $(CURDIR)/files/scripts/firewall_include.sh $(1)/etc/concord/scripts/firewall_include.sh
 	$(INSTALL_BIN) $(CURDIR)/files/scripts/update_geodata.sh $(1)/etc/concord/scripts/update_geodata.sh
 	$(INSTALL_BIN) $(CURDIR)/files/scripts/debug.sh $(1)/etc/concord/scripts/debug.sh

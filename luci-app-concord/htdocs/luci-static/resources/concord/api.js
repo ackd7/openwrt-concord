@@ -127,6 +127,53 @@ const callDebugReport = rpc.declare({
 	method: 'debug_report'
 });
 
+const callTsubasaStatus = rpc.declare({
+	object: 'luci.concord',
+	method: 'tsubasa_status'
+});
+
+const callSaveTsubasaSettings = rpc.declare({
+	object: 'luci.concord',
+	method: 'save_tsubasa_settings',
+	params: ['bin_storage', 'auto_download']
+});
+
+const callTsubasaDownload = rpc.declare({
+	object: 'luci.concord',
+	method: 'tsubasa_download',
+	params: ['kind', 'url']
+});
+
+const callTsubasaInstallUploaded = rpc.declare({
+	object: 'luci.concord',
+	method: 'tsubasa_install_uploaded',
+	params: ['kind', 'filename']
+});
+
+const callTsubasaParseLink = rpc.declare({
+	object: 'luci.concord',
+	method: 'tsubasa_parse_link',
+	params: ['link']
+});
+
+const callSaveTsubasa = rpc.declare({
+	object: 'luci.concord',
+	method: 'save_tsubasa',
+	params: ['id', 'enabled', 'name', 'mode', 'link', 'server', 'password', 'listen_port', 'tun_addr', 'transport', 'look', 'look_name', 'obfs', 'obfs_prefix', 'fec', 'paths', 'streams_tcp', 'streams_udp', 'extra_ips']
+});
+
+const callDeleteTsubasa = rpc.declare({
+	object: 'luci.concord',
+	method: 'delete_tsubasa',
+	params: ['id']
+});
+
+const callTsubasaLog = rpc.declare({
+	object: 'luci.concord',
+	method: 'tsubasa_log',
+	params: ['id', 'lines']
+});
+
 return baseclass.extend({
 	status: () => callStatus(),
 	serviceAction: (action) => callServiceAction(action),
@@ -201,5 +248,33 @@ return baseclass.extend({
 	clashApi: (method, path, query, body) => callClashApi(method || 'GET', path || '/', query || '', body || ''),
 	logs: (lines) => callLogs(lines || 200),
 	clearLogs: () => callClearLogs(),
-	debugReport: () => callDebugReport()
+	debugReport: () => callDebugReport(),
+	tsubasaStatus: () => callTsubasaStatus(),
+	saveTsubasaSettings: (bin_storage, auto_download) => callSaveTsubasaSettings(bin_storage || 'tmpfs', auto_download !== false),
+	tsubasaDownload: (kind, url) => callTsubasaDownload(kind || 'yamabiko', url || ''),
+	tsubasaInstallUploaded: (kind, filename) => callTsubasaInstallUploaded(kind || 'yamabiko', filename || ''),
+	tsubasaParseLink: (link) => callTsubasaParseLink(link || ''),
+	saveTsubasa: (t) => callSaveTsubasa(
+		t.id || '',
+		t.enabled !== false,
+		t.name || '',
+		t.mode || 'yamabiko_socks',
+		t.link || '',
+		t.server || '',
+		t.password || '',
+		Number(t.listen_port) || 10801,
+		t.tun_addr || '10.9.0.2/24',
+		t.transport || 'udp',
+		t.look || '',
+		t.look_name || '',
+		t.obfs !== false,
+		t.obfs_prefix || '',
+		t.fec !== false,
+		Number(t.paths) || 4,
+		t.streams_tcp !== false,
+		!!t.streams_udp,
+		t.extra_ips || ''
+	),
+	deleteTsubasa: (id) => callDeleteTsubasa(id),
+	tsubasaLog: (id, lines) => callTsubasaLog(id, lines || 150)
 });

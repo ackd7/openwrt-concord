@@ -83,8 +83,12 @@ make package/feeds/concord/luci-app-concord/compile V=s -j$(nproc)
    - 支持 **Redirect + TProxy（默认推荐）**、**Full TProxy**、**TUN（Rust 用户态 BBR 栈）** 及 **Core-Only（仅核心模式）**。
    - 内置 **Fake-IP Ping 劫持**（ICMP / ICMPv6 echo-request 重定向）与可选 **仅代理常见端口（绕过 BT/PT 高端口）**，默认放行保留网段、Tailscale `100.64.0.0/10` 与 UDP `41641 / 3478`，支持可选拦截 QUIC (UDP 443)、国内 IP 绕行及按局域网设备 IP/MAC 精确控制（fail-closed）。
 4. **Caramel Mochi + Hallmark 规范 LuCI 控制台**
-   - 6 大工作区：**总览 · 代理节点（含实时连接监控与一键断连） · 分流规则 · 配置订阅（按订阅独立开关定时更新） · 透明路由 · 日志诊断**。
+   - 6 大工作区：**总览 · 代理节点（含实时连接监控与一键断连） · 分流规则（含多订阅节点池与自定义策略组） · 配置订阅（按订阅独立开关定时更新 + Tsubasa 旁挂隧道管理） · 透明路由 · 日志诊断**。
    - 温暖焦糖奶油画布（支持浅/深色切换）、零原生 `<select>`（液态毛玻璃 Picker Sheet）、零闪烁原地 diff 轮询、通过本机 `ubus` 桥接 Concord Clash REST API，并支持按需开启局域网外部面板访问（Zashboard / MetaCubeXD）与一键复制连接凭据。
+5. **Tsubasa / Yamabiko 抗丢包隧道旁挂集成（零魔改核心）**
+   - 直接在线拉取或本地上传官方预编译 `yamabiko`（纯 `mode = "proxy"` SOCKS5 流模式，不建 TUN、不抢路由与 DNS）或 `tsubasa-client`（原生 UDP 隧道）二进制，支持 `tmpfs` 内存运行。
+   - 通过 `procd` 以 `nogroup`（GID `65534`）独立运行，并在 `nftables`（`meta skgid 65534 return` + 服务端 IP 自动集合）与 `mixin.uc`（服务端域名/IP 自动直连与 `fake-ip-filter`）实现双层零回环防死循环。
+   - 支持一键粘贴解析 `tsubasa://` 分享链接、环境变量安全注入密码（`TSUBASA_PASSWORD` 不落盘），启用的 Yamabiko 隧道会自动以 `[Tsubasa] <名称>` 注入多订阅节点池，可直接编入任意自定义策略组参与测速、分流与监控。
 
 ---
 

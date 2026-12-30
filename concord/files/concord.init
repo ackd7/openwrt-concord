@@ -13,6 +13,7 @@ extra_command 'sync_cron' 'Synchronize Concord cron entries'
 extra_command 'test_profile' 'Validate current runtime profile with concord -t'
 extra_command 'clear_logs' 'Clear application and core logs'
 extra_command 'download_core' 'Download or update Concord binary'
+extra_command 'download_tsubasa' 'Download yamabiko or tsubasa-client binary'
 
 HIJACK_STATE_PATH="$RUN_DIR/hijack.state"
 
@@ -62,12 +63,14 @@ hijack_state_signature() {
 	config_get_bool api_lan_access "core" "api_lan_access" 0
 	config_get memory_limit_mb "core" "memory_limit_mb" "192"
 	config_get_bool jemalloc_low_rss "core" "jemalloc_low_rss" 1
-	printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+	local tsubasa_sig
+	tsubasa_sig="$(ucode -e 'import { cursor } from "uci"; import { get_tsubasa_signature } from "/etc/concord/ucode/tsubasa_render.uc"; const u = cursor(); u.load("concord"); print(get_tsubasa_signature(u));' 2>/dev/null || echo '')"
+	printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
 		"$proxy_enabled" "$tcp_mode" "$udp_mode" "$core_only" "$tun_device" "$routing_mark" "$lan_acl_mode" \
 		"$ipv4_proxy" "$ipv6_proxy" "$dns_mode" "$fake_ip6_range" \
 		"$tproxy_fw_mark" "$tproxy_fw_mask" "$tun_fw_mark" "$tun_fw_mask" \
 		"$tproxy_rule_pref" "$tun_rule_pref" "$tproxy_route_table" "$tun_route_table" "$dummy_device" \
-		"$api_lan_access" "$memory_limit_mb" "$jemalloc_low_rss"
+		"$api_lan_access" "$memory_limit_mb" "$jemalloc_low_rss" "$tsubasa_sig"
 }
 
 boot_func() {
@@ -220,10 +223,18 @@ download_core() {
 	"$CORE_MANAGER_SH" download "$1"
 }
 
+download_tsubasa() {
+	concord_prepare_dirs
+	"$TSUBASA_MANAGER_SH" download "${1:-yamabiko}" "$2"
+}
+
 clear_logs() {
 	mkdir -p "$LOG_DIR"
 	: > "$APP_LOG_PATH"
 	: > "$CORE_LOG_PATH"
+	for lf in "$LOG_DIR"/tsubasa_*.log; do
+		[ -f "$lf" ] && : > "$lf"
+	done
 	concord_log "Log" "Logs cleared."
 }
 
@@ -286,6 +297,122 @@ prepare_runtime_profile() {
 		return 1
 	fi
 	return 0
+}
+
+_tsubasa_field() {
+	ucode -e 'import { cursor } from "uci"; import { load_tsubasa_tunnels } from "/etc/concord/ucode/tsubasa_render.uc"; const u = cursor(); u.load("concord"); const ts = load_tsubasa_tunnels(u); for (let i = 0; i < length(ts); i++) { if (ts[i].id == ARGV[0]) { const v = ts[i][ARGV[1]]; print(v === true ? "1" : (v === false ? "0" : (v ?? ""))); exit(0); } } exit(1);' "$1" "$2" 2>/dev/null
+}
+
+start_tsubasa_tunnels() {
+	local storage ypath cpath auto_dl
+	config_get storage "tsubasa" "bin_storage" "tmpfs"
+	config_get ypath "tsubasa" "yamabiko_path" ""
+	config_get cpath "tsubasa" "client_path" ""
+	config_get_bool auto_dl "tsubasa" "auto_download" 1
+	if [ -z "$ypath" ]; then
+		[ "$storage" = "persistent" ] && ypath="/usr/bin/yamabiko" || ypath="/tmp/concord/yamabiko"
+	fi
+	if [ -z "$cpath" ]; then
+		[ "$storage" = "persistent" ] && cpath="/usr/bin/tsubasa-client" || cpath="/tmp/concord/tsubasa-client"
+	fi
+
+	mkdir -p "$TSUBASA_RUN_DIR"
+
+	_start_one_tsubasa() {
+		local tid="$1"
+		printf '%s\n' "$tid" | grep -Eq '^[A-Za-z0-9._-]+$' || return 0
+		local en mode
+		config_get_bool en "$tid" "enabled" 0
+		[ "$en" = 1 ] || return 0
+		config_get mode "$tid" "mode" "yamabiko_socks"
+
+		local kind tbin
+		if [ "$mode" = "udp_tunnel" ]; then
+			kind="client"
+			tbin="$cpath"
+		else
+			kind="yamabiko"
+			tbin="$ypath"
+		fi
+		if ! is_safe_core_path "$tbin"; then
+			concord_log "Tsubasa" "Skipping '${tid}': unsafe binary path ${tbin}."
+			return 0
+		fi
+		if [ ! -x "$tbin" ]; then
+			if [ "$auto_dl" = 1 ]; then
+				concord_log "Tsubasa" "Binary missing for '${tid}' (${tbin}); auto-downloading ${kind}..."
+				"$TSUBASA_MANAGER_SH" download "$kind" >/dev/null 2>&1 || true
+			fi
+		fi
+		if [ ! -x "$tbin" ]; then
+			concord_log "Tsubasa" "Skipping '${tid}': ${kind} binary not installed at ${tbin}."
+			return 0
+		fi
+
+		local logf="$LOG_DIR/tsubasa_${tid}.log"
+		local pidf="$TSUBASA_RUN_DIR/${tid}.pid"
+		touch "$logf"
+
+		if [ "$mode" = "udp_tunnel" ]; then
+			local srv pw port transport look look_name obfs fec paths
+			srv="$(_tsubasa_field "$tid" server)"
+			if [ -z "$srv" ]; then
+				concord_log "Tsubasa" "Skipping '${tid}': empty server endpoint."
+				return 0
+			fi
+			pw="$(_tsubasa_field "$tid" password)"
+			port="$(_tsubasa_field "$tid" listen_port)"
+			transport="$(_tsubasa_field "$tid" transport)"
+			look="$(_tsubasa_field "$tid" look)"
+			look_name="$(_tsubasa_field "$tid" look_name)"
+			obfs="$(_tsubasa_field "$tid" obfs)"
+			fec="$(_tsubasa_field "$tid" fec)"
+			paths="$(_tsubasa_field "$tid" paths)"
+
+			set -- "$tbin" -listen "127.0.0.1:${port:-10801}" -server "$srv" -transport "${transport:-udp}" -paths "${paths:-4}"
+			if [ "$fec" = "0" ]; then set -- "$@" -fec=false; else set -- "$@" -fec; fi
+			if [ -n "$look" ]; then
+				set -- "$@" -look "$look"
+				[ -n "$look_name" ] && set -- "$@" -look-name "$look_name"
+			else
+				if [ "$obfs" = "0" ]; then set -- "$@" -obfs=false; else set -- "$@" -obfs; fi
+			fi
+
+			concord_log "Tsubasa" "Starting tsubasa-client sidecar '${tid}' on 127.0.0.1:${port:-10801}..."
+			procd_open_instance "tsubasa_${tid}"
+			procd_set_param command /bin/sh -c 'log="$1"; shift; exec "$@" >> "$log" 2>&1' _ "$logf" "$@"
+			procd_set_param group nogroup
+			procd_set_param pidfile "$pidf"
+			procd_set_param respawn 3600 5 5
+			procd_set_param limits nofile="16384 16384"
+			[ -n "$pw" ] && procd_append_param env "TSUBASA_PASSWORD=${pw}"
+			procd_close_instance
+		else
+			local toml="$TSUBASA_RUN_DIR/${tid}.toml"
+			local pw check_out
+			if ! pw="$(ucode -e 'import { render_tunnel_file } from "/etc/concord/ucode/tsubasa_render.uc"; const t = render_tunnel_file(ARGV[0], ARGV[1]); if (!t) exit(1); print(t.password || "");' "$tid" "$toml" 2>/dev/null)"; then
+				concord_log "Tsubasa" "Skipping '${tid}': failed to render yamabiko config (check server endpoint)."
+				return 0
+			fi
+			if ! check_out="$(TSUBASA_PASSWORD="$pw" "$tbin" -check -config "$toml" </dev/null 2>&1)"; then
+				concord_log "Tsubasa" "Skipping '${tid}': yamabiko -check failed: ${check_out}"
+				return 0
+			fi
+
+			concord_log "Tsubasa" "Starting yamabiko proxy sidecar '${tid}'..."
+			procd_open_instance "tsubasa_${tid}"
+			procd_set_param command "$tbin" -config "$toml" -log "$logf"
+			procd_set_param file "$toml"
+			procd_set_param group nogroup
+			procd_set_param pidfile "$pidf"
+			procd_set_param respawn 3600 5 5
+			procd_set_param limits nofile="16384 16384"
+			[ -n "$pw" ] && procd_append_param env "TSUBASA_PASSWORD=${pw}"
+			procd_close_instance
+		fi
+	}
+
+	config_foreach _start_one_tsubasa tsubasa
 }
 
 start_service() {
@@ -375,6 +502,9 @@ start_service() {
 	cur_wmem="$(sysctl -e -n net.core.wmem_max 2>/dev/null || echo 0)"
 	[ "${cur_rmem:-0}" -lt 4194304 ] 2>/dev/null && sysctl -q -w net.core.rmem_max=4194304 2>/dev/null || true
 	[ "${cur_wmem:-0}" -lt 4194304 ] 2>/dev/null && sysctl -q -w net.core.wmem_max=4194304 2>/dev/null || true
+
+	# Start optional Tsubasa / Yamabiko sidecar instances (nogroup GID 65534, auto-bypassed in nftables)
+	start_tsubasa_tunnels
 
 	concord_log "Core" "Starting Concord (${bin}${mem_args:+ $mem_args})..."
 	procd_open_instance concord
@@ -580,6 +710,7 @@ cleanup() {
 	fi
 
 	rm -f "$STARTED_FLAG_PATH" "$HIJACKED_FLAG_PATH" "$HIJACK_STATE_PATH"
+	rm -f "$TSUBASA_RUN_DIR"/*.pid "$TSUBASA_RUN_DIR"/*.toml 2>/dev/null || true
 
 	if [ "$clear_stop" = 1 ]; then
 		: > "$APP_LOG_PATH"

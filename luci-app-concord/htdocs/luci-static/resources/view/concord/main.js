@@ -106,6 +106,30 @@ const PICKER_OPTIONS = {
 	lb_strategy: [
 		{ value: 'consistent-hashing', label: '一致性哈希 (consistent-hashing)', desc: '同一目标站固定落到同一节点，减少风控与跳 IP' },
 		{ value: 'round-robin', label: '轮询 (round-robin)', desc: '按顺序轮流分配连接' }
+	],
+	tsubasa_storage: [
+		{ value: 'tmpfs', label: '内存模式 (/tmp/concord，推荐)', desc: '不占用路由器闪存，约占 17MB 内存，重启后自动拉取或手动上传' },
+		{ value: 'persistent', label: '闪存持久化 (/usr/bin)', desc: '永久保存至路由器闪存，需确保 /overlay 可用空间大于 35MB' }
+	],
+	tsubasa_mode: [
+		{ value: 'yamabiko_socks', label: 'Yamabiko 代理隧道（自动注入节点池，推荐）', desc: '纯 SOCKS5 本地出站，自动以 [Tsubasa] 名称加入多订阅节点池，零接管路由' },
+		{ value: 'udp_tunnel', label: '原生 UDP 隧道 (tsubasa-client)', desc: '本地 UDP 端口转发，适合配合 WireGuard / Hysteria2 / TUIC 链路加速' }
+	],
+	tsubasa_transport: [
+		{ value: 'udp', label: 'UDP（标准模式，延迟最低）', desc: '原生多路径 UDP 传输 + FEC 抗丢包' },
+		{ value: 'faketcp', label: 'FakeTCP（穿透 UDP 限速/阻断）', desc: '将报文封装为伪 TCP 报文，绕过运营商 UDP QoS' },
+		{ value: 'faketcp-auto', label: 'FakeTCP Auto（自动探测回退）', desc: '优先尝试 UDP，遇阻断自动切换 FakeTCP' }
+	],
+	tsubasa_look: [
+		{ value: '', label: '默认 Obfs 混淆（推荐）', desc: '内置流加密混淆，零固定协议指纹' },
+		{ value: 'quic', label: 'QUIC / HTTP3 伪装', desc: '将外层报文伪装为标准 QUIC 连接' },
+		{ value: 'tls', label: 'TLS 1.3 伪装', desc: '将外层报文伪装为标准 TLS 握手与记录层' }
+	],
+	tsubasa_paths: [
+		{ value: '1', label: '1 条路径', desc: '单路低开销，适合轻度丢包网络' },
+		{ value: '2', label: '2 条路径', desc: '双路并发抗抖动，内存与带宽开销均衡' },
+		{ value: '4', label: '4 条路径（默认推荐）', desc: '四路并发与动态选路，显著改善晚高峰丢包' },
+		{ value: '8', label: '8 条路径', desc: '高并发多路冗余，适合极端弱网环境' }
 	]
 };
 
@@ -206,7 +230,8 @@ return view.extend({
 			api.status().catch(() => null),
 			api.listProfiles().catch(() => ({ profile_mode: 'profile', active: '', files: [], subscriptions: [] })),
 			api.profileGroups().catch(() => ({ groups: [] })),
-			api.poolNodes().catch(() => ({ profile_mode: 'profile', sources: [], nodes: [], groups: [], exclude_nodes: [] }))
+			api.poolNodes().catch(() => ({ profile_mode: 'profile', sources: [], nodes: [], groups: [], exclude_nodes: [] })),
+			api.tsubasaStatus().catch(() => ({ bin_storage: 'tmpfs', auto_download: true, yamabiko: {}, client: {}, tunnels: [] }))
 		]);
 	},
 
@@ -215,6 +240,7 @@ return view.extend({
 		const initialProfiles = data[2] || { profile_mode: 'profile', active: '', files: [], subscriptions: [] };
 		const initialGroups = (data[3] && Array.isArray(data[3].groups)) ? data[3].groups : [];
 		const initialPool = data[4] || { profile_mode: 'profile', sources: [], nodes: [], groups: [], exclude_nodes: [] };
+		const initialTsubasa = data[5] || { bin_storage: 'tmpfs', auto_download: true, yamabiko: {}, client: {}, tunnels: [] };
 
 		const state = {
 			tab: this.getInitialTab(),
@@ -224,6 +250,7 @@ return view.extend({
 			profiles: initialProfiles,
 			profileGroups: initialGroups,
 			pool: initialPool,
+			tsubasa: initialTsubasa,
 			proxies: null,
 			proxiesLoading: false,
 			proxiesError: '',
@@ -314,6 +341,8 @@ return view.extend({
 		};
 
 		let closeGroupModal = () => {};
+		let closeTsubasaModal = () => {};
+		let closeTsubasaLogModal = () => {};
 		const onDocumentKeydown = (ev) => {
 			if (sheetBackdrop.classList.contains('is-open')) {
 				if (ev.key === 'Escape') {
@@ -337,6 +366,8 @@ return view.extend({
 				return;
 			}
 			if (ev.key === 'Escape') {
+				closeTsubasaLogModal();
+				closeTsubasaModal();
 				closeGroupModal();
 			}
 		};
@@ -392,6 +423,7 @@ return view.extend({
 			if (tabId === 'profiles') {
 				refreshProfiles();
 				refreshPoolData();
+				refreshTsubasa();
 			}
 			if (tabId === 'logs') refreshLogs();
 		};
@@ -2585,6 +2617,697 @@ return view.extend({
 			renderProfilesTables();
 		};
 
+		// ==================== TSUBASA / YAMABIKO SIDECAR MANAGER ====================
+		refs.tsubasaYamabikoMeta = el('span', { className: 'cd-row-hint' });
+		refs.tsubasaClientMeta = el('span', { className: 'cd-row-hint' });
+		refs.tsubasaStorageSpan = el('span', { textContent: optionLabel('tsubasa_storage', (state.tsubasa && state.tsubasa.bin_storage) || 'tmpfs') });
+		refs.tsubasaUploadMeta = el('span', { className: 'cd-row-hint' });
+		refs.tsubasaProgressFill = el('div', { className: 'cd-progress-fill' });
+		refs.tsubasaProgressBar = el('div', { className: 'cd-progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0' }, [
+			refs.tsubasaProgressFill
+		]);
+		refs.tsubasaUploadStatus = el('div', { className: 'cd-upload-status', hidden: true }, [
+			refs.tsubasaUploadMeta,
+			refs.tsubasaProgressBar
+		]);
+		refs.tsubasaTbody = el('tbody');
+
+		const setTsubasaUploadProgress = (pct) => {
+			const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+			refs.tsubasaProgressFill.style.transform = 'scaleX(' + (clamped / 100) + ')';
+			refs.tsubasaProgressBar.setAttribute('aria-valuenow', String(clamped));
+		};
+
+		let tsubasaUploadKind = 'yamabiko';
+		refs.tsubasaFileInput = el('input', {
+			type: 'file',
+			hidden: true,
+			accept: '.gz,.tgz,.bin,application/gzip,application/octet-stream,*',
+			onChange: async () => {
+				const file = refs.tsubasaFileInput.files && refs.tsubasaFileInput.files[0];
+				refs.tsubasaFileInput.value = '';
+				if (!file) return;
+				if (file.size === 0) { showToast('所选文件为空'); return; }
+				const kind = tsubasaUploadKind;
+				const label = kind === 'client' ? 'tsubasa-client' : 'yamabiko';
+				refs.tsubasaUploadStatus.hidden = false;
+				setTsubasaUploadProgress(0);
+				refs.tsubasaUploadMeta.textContent = '准备上传 ' + label + '：' + file.name + ' (' + fmtBytes(file.size) + ')';
+				try {
+					await api.uploadCoreFile(file, (pct, loaded, total) => {
+						setTsubasaUploadProgress(pct);
+						refs.tsubasaUploadMeta.textContent = '正在上传 ' + file.name + '：' + pct + '% (' + fmtBytes(loaded) + ' / ' + fmtBytes(total) + ')';
+					});
+					setTsubasaUploadProgress(100);
+					refs.tsubasaUploadMeta.textContent = '上传完成，正在解压并校验架构 (-version)...';
+					const res = await api.tsubasaInstallUploaded(kind, file.name);
+					if (res && res.ok) {
+						refs.tsubasaUploadMeta.textContent = label + ' 安装成功：' + (res.output || '完成');
+						showToast(label + ' 已就绪');
+						if (res.status) { state.tsubasa = res.status; renderTsubasaSection(); }
+						else await refreshTsubasa();
+					} else {
+						const errTxt = (res && res.output) || '安装失败，请检查文件格式与架构';
+						refs.tsubasaUploadMeta.textContent = '安装失败：' + errTxt;
+						showToast(label + ' 安装失败：' + errTxt.slice(0, 80));
+					}
+				} catch (err) {
+					const em = (err && err.message) || String(err);
+					refs.tsubasaUploadMeta.textContent = '上传出错：' + em;
+					showToast('上传失败：' + em.slice(0, 80));
+				}
+			}
+		});
+
+		const downloadTsubasaBin = async (kind, btn) => {
+			const label = kind === 'client' ? 'tsubasa-client' : 'yamabiko';
+			btn.disabled = true;
+			btn.setAttribute('aria-busy', 'true');
+			showToast('正在从 GitHub 下载 ' + label + '（遵循已配置镜像）');
+			try {
+				const res = await api.tsubasaDownload(kind, '');
+				if (res && res.ok) {
+					showToast(label + ' 下载就绪：' + (res.output || '完成'));
+					if (res.status) { state.tsubasa = res.status; renderTsubasaSection(); }
+					else await refreshTsubasa();
+				} else {
+					showToast(label + ' 下载失败：' + ((res && res.output) ? res.output.slice(0, 90) : '请检查网络或手动上传'));
+				}
+			} catch (err) {
+				showToast('下载出错：' + (err.message || err));
+			} finally {
+				btn.disabled = false;
+				btn.removeAttribute('aria-busy');
+			}
+		};
+
+		const tsubasaStorageBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => openPicker('Tsubasa 程序存放位置', PICKER_OPTIONS.tsubasa_storage, (state.tsubasa && state.tsubasa.bin_storage) || 'tmpfs', async (v, lbl) => {
+				const r = await api.saveTsubasaSettings(v, state.tsubasa ? state.tsubasa.auto_download !== false : true);
+				if (r && r.ok) {
+					refs.tsubasaStorageSpan.textContent = lbl;
+					if (r.status) state.tsubasa = r.status;
+					renderTsubasaSection();
+					showToast('已切换 Tsubasa 存储位置');
+				}
+			})
+		}, [refs.tsubasaStorageSpan, el('span', { innerHTML: ICONS.chevron })]);
+
+		// Tsubasa Log Modal
+		let tsubLogId = '';
+		let tsubLogReturnFocus = null;
+		const tsubLogTitle = el('h3', { className: 'cd-sheet-title', textContent: 'Tsubasa 隧道日志' });
+		const tsubLogPre = el('pre', { className: 'cd-log-pre', textContent: '暂无日志' });
+		const loadTsubasaLog = async () => {
+			if (!tsubLogId) return;
+			const r = await api.tsubasaLog(tsubLogId, 200).catch(() => null);
+			tsubLogPre.textContent = (r && r.ok && r.log) ? r.log : '暂无日志输出（请确认隧道已启用并重载服务）';
+			tsubLogPre.scrollTop = tsubLogPre.scrollHeight;
+		};
+		const tsubasaLogBackdrop = el('div', {
+			className: 'cd-modal-backdrop',
+			'aria-hidden': 'true',
+			onClick: (ev) => { if (ev.target === tsubasaLogBackdrop) closeTsubasaLogModal(); }
+		}, [
+			el('div', { className: 'cd-modal', role: 'dialog', 'aria-modal': 'true' }, [
+				el('div', { className: 'cd-sheet-head', style: 'margin-bottom:0' }, [
+					tsubLogTitle,
+					el('div', { className: 'cd-chip-row' }, [
+						el('button', { type: 'button', className: 'cd-btn cd-btn-sand cd-btn-sm', textContent: '刷新', onClick: loadTsubasaLog }),
+						el('button', {
+							type: 'button',
+							className: 'cd-btn cd-btn-icon',
+							'aria-label': '关闭日志窗口',
+							innerHTML: ICONS.close,
+							onClick: () => closeTsubasaLogModal()
+						})
+					])
+				]),
+				el('div', { className: 'cd-modal-body' }, [tsubLogPre])
+			])
+		]);
+		closeTsubasaLogModal = () => {
+			const wasOpen = tsubasaLogBackdrop.classList.contains('is-open');
+			tsubasaLogBackdrop.classList.remove('is-open');
+			tsubasaLogBackdrop.setAttribute('aria-hidden', 'true');
+			tsubLogId = '';
+			if (wasOpen && tsubLogReturnFocus && typeof tsubLogReturnFocus.focus === 'function') tsubLogReturnFocus.focus();
+			tsubLogReturnFocus = null;
+		};
+		const openTsubasaLogModal = (t) => {
+			tsubLogReturnFocus = document.activeElement || null;
+			tsubLogId = t.id;
+			tsubLogTitle.textContent = '隧道日志：' + (t.name || t.id);
+			tsubLogPre.textContent = '加载中...';
+			tsubasaLogBackdrop.classList.add('is-open');
+			tsubasaLogBackdrop.setAttribute('aria-hidden', 'false');
+			loadTsubasaLog();
+		};
+
+		// Tsubasa Tunnel Editor Modal
+		let tmDraft = null;
+		let tmReturnFocus = null;
+		const tmTitle = el('h3', { className: 'cd-sheet-title' });
+		const tmLinkInp = el('input', { type: 'text', className: 'cd-input', placeholder: '粘贴 tsubasa://password@host:port?...#名称 一键自动填充' });
+		const tmNameInp = el('input', { type: 'text', className: 'cd-input', placeholder: '例如：日本抗丢包 / 洛杉矶线路' });
+		const tmServerInp = el('input', { type: 'text', className: 'cd-input', placeholder: '例如：1.2.3.4:15300 或 host:15300-15363（逗号分隔多出口）' });
+		const tmPortInp = el('input', { type: 'text', className: 'cd-input', placeholder: '10801' });
+		const tmPassInp = el('input', { type: 'password', className: 'cd-input', placeholder: '服务端预共享密码（PSK）', autocomplete: 'new-password' });
+		const tmTunAddrInp = el('input', { type: 'text', className: 'cd-input', placeholder: '10.9.0.2/24' });
+		const tmLookNameInp = el('input', { type: 'text', className: 'cd-input', placeholder: '可选，如 www.cloudflare.com（QUIC/TLS 伪装 SNI）' });
+		const tmExtraIpsInp = el('input', { type: 'text', className: 'cd-input', placeholder: '可选，附加直连放行 IP 或域名，空格分隔' });
+
+		const tmModeLbl = el('span');
+		const tmTransportLbl = el('span');
+		const tmLookLbl = el('span');
+		const tmPathsLbl = el('span');
+
+		const tmFecSw = el('button', { type: 'button', role: 'switch', className: 'cd-switch', 'aria-label': '启用 FEC 前向纠错', 'aria-checked': 'true' });
+		const tmStreamsTcpSw = el('button', { type: 'button', role: 'switch', className: 'cd-switch', 'aria-label': '启用 TCP 代理流', 'aria-checked': 'true' });
+		const tmStreamsUdpSw = el('button', { type: 'button', role: 'switch', className: 'cd-switch', 'aria-label': '启用 UDP 代理流', 'aria-checked': 'false' });
+		const tmEnabledSw = el('button', { type: 'button', role: 'switch', className: 'cd-switch', 'aria-label': '启用此隧道', 'aria-checked': 'true' });
+
+		const tmYamabikoOnlyBox = el('div', { className: 'cd-list', style: 'margin-top:8px' }, [
+			el('div', { className: 'cd-row' }, [
+				el('div', { className: 'cd-row-info' }, [
+					el('span', { className: 'cd-row-label', textContent: '隧道内部地址 (tun-addr)' }),
+					el('span', { className: 'cd-row-hint', textContent: '纯代理模式仅用于隧道协商，不会创建系统虚拟网卡或改写路由' })
+				]),
+				el('div', { style: 'width:180px' }, [tmTunAddrInp])
+			]),
+			el('div', { className: 'cd-row' }, [
+				el('div', { className: 'cd-row-info' }, [
+					el('span', { className: 'cd-row-label', textContent: '启用 TCP 代理流 (streams.tcp)' }),
+					el('span', { className: 'cd-row-hint', textContent: '通过 Tsubasa 隧道承载 SOCKS5 TCP 连接（必开）' })
+				]),
+				tmStreamsTcpSw
+			]),
+			el('div', { className: 'cd-row' }, [
+				el('div', { className: 'cd-row-info' }, [
+					el('span', { className: 'cd-row-label', textContent: '启用 UDP 代理流 (streams.udp)' }),
+					el('span', { className: 'cd-row-hint', textContent: '需要服务端支持 UDP 流转发；开启后同步打开节点池 UDP 支持' })
+				]),
+				tmStreamsUdpSw
+			])
+		]);
+
+		const syncTmForm = () => {
+			if (!tmDraft) return;
+			tmNameInp.value = tmDraft.name || '';
+			tmServerInp.value = tmDraft.server || '';
+			tmPortInp.value = String(tmDraft.listen_port || 10801);
+			tmPassInp.value = tmDraft.password || '';
+			tmPassInp.placeholder = (tmDraft.id && tmDraft.has_password) ? '留空保持原密码不变' : '服务端预共享密码（PSK）';
+			tmTunAddrInp.value = tmDraft.tun_addr || '10.9.0.2/24';
+			tmLookNameInp.value = tmDraft.look_name || '';
+			tmExtraIpsInp.value = tmDraft.extra_ips || '';
+			tmModeLbl.textContent = optionLabel('tsubasa_mode', tmDraft.mode);
+			tmTransportLbl.textContent = optionLabel('tsubasa_transport', tmDraft.transport);
+			tmLookLbl.textContent = optionLabel('tsubasa_look', tmDraft.look);
+			tmPathsLbl.textContent = optionLabel('tsubasa_paths', String(tmDraft.paths || 4));
+			tmFecSw.setAttribute('aria-checked', tmDraft.fec ? 'true' : 'false');
+			tmStreamsTcpSw.setAttribute('aria-checked', tmDraft.streams_tcp ? 'true' : 'false');
+			tmStreamsUdpSw.setAttribute('aria-checked', tmDraft.streams_udp ? 'true' : 'false');
+			tmEnabledSw.setAttribute('aria-checked', tmDraft.enabled ? 'true' : 'false');
+			tmYamabikoOnlyBox.hidden = tmDraft.mode !== 'yamabiko_socks';
+		};
+
+		tmFecSw.addEventListener('click', () => { if (!tmDraft) return; tmDraft.fec = !tmDraft.fec; syncTmForm(); });
+		tmStreamsTcpSw.addEventListener('click', () => { if (!tmDraft) return; tmDraft.streams_tcp = !tmDraft.streams_tcp; syncTmForm(); });
+		tmStreamsUdpSw.addEventListener('click', () => { if (!tmDraft) return; tmDraft.streams_udp = !tmDraft.streams_udp; syncTmForm(); });
+		tmEnabledSw.addEventListener('click', () => { if (!tmDraft) return; tmDraft.enabled = !tmDraft.enabled; syncTmForm(); });
+		tmNameInp.addEventListener('input', () => { if (tmDraft) tmDraft.name = tmNameInp.value; });
+		tmServerInp.addEventListener('input', () => { if (tmDraft) tmDraft.server = tmServerInp.value; });
+		tmPortInp.addEventListener('input', () => { if (tmDraft) tmDraft.listen_port = tmPortInp.value; });
+		tmPassInp.addEventListener('input', () => { if (tmDraft) tmDraft.password = tmPassInp.value; });
+		tmTunAddrInp.addEventListener('input', () => { if (tmDraft) tmDraft.tun_addr = tmTunAddrInp.value; });
+		tmLookNameInp.addEventListener('input', () => { if (tmDraft) tmDraft.look_name = tmLookNameInp.value; });
+		tmExtraIpsInp.addEventListener('input', () => { if (tmDraft) tmDraft.extra_ips = tmExtraIpsInp.value; });
+
+		const tmModeBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => tmDraft && openPicker('选择隧道工作模式', PICKER_OPTIONS.tsubasa_mode, tmDraft.mode, (v) => {
+				tmDraft.mode = v;
+				syncTmForm();
+			})
+		}, [tmModeLbl, el('span', { innerHTML: ICONS.chevron })]);
+
+		const tmTransportBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => tmDraft && openPicker('选择传输层', PICKER_OPTIONS.tsubasa_transport, tmDraft.transport, (v) => {
+				tmDraft.transport = v;
+				syncTmForm();
+			})
+		}, [tmTransportLbl, el('span', { innerHTML: ICONS.chevron })]);
+
+		const tmLookBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => tmDraft && openPicker('选择流量伪装模式', PICKER_OPTIONS.tsubasa_look, tmDraft.look, (v) => {
+				tmDraft.look = v;
+				tmDraft.obfs = !v;
+				syncTmForm();
+			})
+		}, [tmLookLbl, el('span', { innerHTML: ICONS.chevron })]);
+
+		const tmPathsBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => tmDraft && openPicker('选择多路径并发数', PICKER_OPTIONS.tsubasa_paths, String(tmDraft.paths || 4), (v) => {
+				tmDraft.paths = Number(v) || 4;
+				syncTmForm();
+			})
+		}, [tmPathsLbl, el('span', { innerHTML: ICONS.chevron })]);
+
+		const saveTsubasaModal = async (andReload) => {
+			if (!tmDraft) return;
+			const payload = {
+				id: tmDraft.id || '',
+				enabled: !!tmDraft.enabled,
+				name: String(tmNameInp.value || '').trim(),
+				mode: tmDraft.mode || 'yamabiko_socks',
+				link: '',
+				server: String(tmServerInp.value || '').trim(),
+				password: String(tmPassInp.value || ''),
+				listen_port: Number(String(tmPortInp.value || '').trim()) || 10801,
+				tun_addr: String(tmTunAddrInp.value || '').trim() || '10.9.0.2/24',
+				transport: tmDraft.transport || 'udp',
+				look: tmDraft.look || '',
+				look_name: String(tmLookNameInp.value || '').trim(),
+				obfs: !tmDraft.look,
+				obfs_prefix: tmDraft.obfs_prefix || '',
+				fec: !!tmDraft.fec,
+				paths: Number(tmDraft.paths) || 4,
+				streams_tcp: !!tmDraft.streams_tcp,
+				streams_udp: !!tmDraft.streams_udp,
+				extra_ips: String(tmExtraIpsInp.value || '').trim()
+			};
+			if (!payload.name) { showToast('请填写隧道名称'); return; }
+			if (!payload.server) { showToast('请填写远端服务器地址'); return; }
+			const r = await api.saveTsubasa(payload);
+			if (!r || !r.ok) {
+				showToast('保存失败：' + ((r && r.error) || '请检查参数'));
+				return;
+			}
+			if (r.status) state.tsubasa = r.status;
+			closeTsubasaModal();
+			renderTsubasaSection();
+			await refreshPoolData();
+			if (andReload) {
+				showToast('已保存隧道，正在重启旁挂实例并应用配置');
+				const rr = await api.serviceAction('reload');
+				await refreshTsubasa();
+				await refreshStatus(true);
+				showToast(rr && rr.ok ? 'Tsubasa 隧道已生效（节点池已同步）' : '已保存，但服务重载失败，请查看日志');
+			} else {
+				showToast('已保存 Tsubasa 隧道（重载服务后启动生效）');
+			}
+		};
+
+		const tsubasaModalBackdrop = el('div', {
+			className: 'cd-modal-backdrop',
+			'aria-hidden': 'true',
+			onClick: (ev) => { if (ev.target === tsubasaModalBackdrop) closeTsubasaModal(); }
+		}, [
+			el('div', { className: 'cd-modal', role: 'dialog', 'aria-modal': 'true' }, [
+				el('div', { className: 'cd-sheet-head', style: 'margin-bottom:0' }, [
+					tmTitle,
+					el('button', {
+						type: 'button',
+						className: 'cd-btn cd-btn-icon',
+						'aria-label': '关闭 Tsubasa 隧道编辑器',
+						innerHTML: ICONS.close,
+						onClick: () => closeTsubasaModal()
+					})
+				]),
+				el('div', { className: 'cd-modal-body' }, [
+					el('div', { className: 'cd-modal-section' }, [
+						el('h4', { className: 'cd-modal-section-title', textContent: '一、快速导入 tsubasa:// 链接（可选）' }),
+						el('div', { className: 'cd-form-inline' }, [
+							tmLinkInp,
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-sand',
+								textContent: '解析链接',
+								onClick: async () => {
+									const raw = tmLinkInp.value.trim();
+									if (!raw) { showToast('请先粘贴 tsubasa:// 分享链接'); return; }
+									const r = await api.tsubasaParseLink(raw);
+									if (!r || !r.ok || !r.parsed) {
+										showToast((r && r.error) || '解析失败，请确认链接格式');
+										return;
+									}
+									const p = r.parsed;
+									if (p.name) tmDraft.name = p.name;
+									if (p.server) tmDraft.server = p.server;
+									if (p.password) tmDraft.password = p.password;
+									if (p.tun_addr) tmDraft.tun_addr = p.tun_addr;
+									if (p.transport) tmDraft.transport = p.transport;
+									tmDraft.look = p.look || '';
+									tmDraft.look_name = p.look_name || '';
+									tmDraft.obfs = p.obfs !== false;
+									tmDraft.obfs_prefix = p.obfs_prefix || '';
+									tmDraft.fec = p.fec !== false;
+									tmDraft.paths = p.paths || 4;
+									syncTmForm();
+									showToast('链接解析成功，已自动填充表单');
+								}
+							})
+						])
+					]),
+					el('div', { className: 'cd-modal-section' }, [
+						el('h4', { className: 'cd-modal-section-title', textContent: '二、基础连接参数' }),
+						el('div', { className: 'cd-grid-2', style: 'margin-bottom:0' }, [
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: '隧道名称（节点池显示为 [Tsubasa] 名称）' }),
+								tmNameInp
+							]),
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: '工作模式' }),
+								tmModeBtn
+							]),
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: '远端服务端地址 (host:port 或多出口逗号分隔)' }),
+								tmServerInp
+							]),
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: '本地监听端口 (127.0.0.1)' }),
+								tmPortInp
+							])
+						]),
+						el('div', { className: 'cd-field-group', style: 'margin-top:8px' }, [
+							el('label', { className: 'cd-field-label', textContent: '预共享密码 (通过环境变量 TSUBASA_PASSWORD 安全注入)' }),
+							tmPassInp
+						])
+					]),
+					el('div', { className: 'cd-modal-section' }, [
+						el('h4', { className: 'cd-modal-section-title', textContent: '三、抗丢包、伪装与流转发设置' }),
+						el('div', { className: 'cd-grid-2', style: 'margin-bottom:0' }, [
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: '传输层协议' }),
+								tmTransportBtn
+							]),
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: '多路径并发数 (paths)' }),
+								tmPathsBtn
+							]),
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: '流量伪装 (look / obfs)' }),
+								tmLookBtn
+							]),
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: '伪装 SNI 域名 (look-name)' }),
+								tmLookNameInp
+							])
+						]),
+						el('div', { className: 'cd-list', style: 'margin-top:8px' }, [
+							el('div', { className: 'cd-row' }, [
+								el('div', { className: 'cd-row-info' }, [
+									el('span', { className: 'cd-row-label', textContent: '启用 FEC + HARQ 前向纠错' }),
+									el('span', { className: 'cd-row-hint', textContent: '丢包时直接本地重建分组，无需等待重传（Tsubasa 核心特性）' })
+								]),
+								tmFecSw
+							]),
+							el('div', { className: 'cd-row' }, [
+								el('div', { className: 'cd-row-info' }, [
+									el('span', { className: 'cd-row-label', textContent: '启用此隧道' }),
+									el('span', { className: 'cd-row-hint', textContent: '启用后随 Concord 启动并自动加入 nogroup 防回环放行' })
+								]),
+								tmEnabledSw
+							])
+						]),
+						tmYamabikoOnlyBox,
+						el('div', { className: 'cd-field-group', style: 'margin-top:8px' }, [
+							el('label', { className: 'cd-field-label', textContent: '附加直连放行 IP 或域名（可选，服务端地址已自动放行）' }),
+							tmExtraIpsInp
+						])
+					])
+				]),
+				el('div', { className: 'cd-modal-foot' }, [
+					el('button', { type: 'button', className: 'cd-btn cd-btn-sand', textContent: '取消', onClick: () => closeTsubasaModal() }),
+					el('button', { type: 'button', className: 'cd-btn cd-btn-sand', textContent: '仅保存', onClick: () => saveTsubasaModal(false) }),
+					el('button', { type: 'button', className: 'cd-btn cd-btn-primary', textContent: '保存并生效', onClick: () => saveTsubasaModal(true) })
+				])
+			])
+		]);
+
+		closeTsubasaModal = () => {
+			const wasOpen = tsubasaModalBackdrop.classList.contains('is-open');
+			tsubasaModalBackdrop.classList.remove('is-open');
+			tsubasaModalBackdrop.setAttribute('aria-hidden', 'true');
+			tmDraft = null;
+			if (wasOpen && tmReturnFocus && typeof tmReturnFocus.focus === 'function') tmReturnFocus.focus();
+			tmReturnFocus = null;
+		};
+
+		const nextFreeTsubasaPort = () => {
+			const used = new Set((state.tsubasa && state.tsubasa.tunnels || []).map((x) => Number(x.listen_port)));
+			let p = 10801;
+			while (used.has(p) && p < 10999) p++;
+			return p;
+		};
+
+		const openTsubasaModal = (existing) => {
+			tmReturnFocus = document.activeElement || null;
+			tmLinkInp.value = '';
+			if (existing) {
+				tmTitle.textContent = '编辑 Tsubasa 隧道：' + (existing.name || existing.id);
+				tmDraft = Object.assign({}, existing, { password: '' });
+			} else {
+				tmTitle.textContent = '新建 Tsubasa 抗丢包隧道';
+				tmDraft = {
+					id: '',
+					enabled: true,
+					name: '',
+					mode: 'yamabiko_socks',
+					server: '',
+					password: '',
+					has_password: false,
+					listen_port: nextFreeTsubasaPort(),
+					tun_addr: '10.9.0.2/24',
+					transport: 'udp',
+					look: '',
+					look_name: '',
+					obfs: true,
+					obfs_prefix: '',
+					fec: true,
+					paths: 4,
+					streams_tcp: true,
+					streams_udp: false,
+					extra_ips: ''
+				};
+			}
+			syncTmForm();
+			tsubasaModalBackdrop.classList.add('is-open');
+			tsubasaModalBackdrop.setAttribute('aria-hidden', 'false');
+			tmNameInp.focus();
+		};
+
+		const renderTsubasaSection = () => {
+			const ts = state.tsubasa || {};
+			const yb = ts.yamabiko || {};
+			const cl = ts.client || {};
+			refs.tsubasaStorageSpan.textContent = optionLabel('tsubasa_storage', ts.bin_storage || 'tmpfs');
+			refs.tsubasaYamabikoMeta.textContent = yb.installed
+				? ('已安装 ' + (yb.version || 'yamabiko') + ' (' + fmtKB(yb.size_kb) + ', ' + (yb.path || '') + ')')
+				: ('未安装，点击右侧下载或手动上传 arm64/amd64 二进制 (' + (yb.path || '/tmp/concord/yamabiko') + ')');
+			refs.tsubasaClientMeta.textContent = cl.installed
+				? ('已安装 ' + (cl.version || 'tsubasa-client') + ' (' + fmtKB(cl.size_kb) + ', ' + (cl.path || '') + ')')
+				: ('未安装，仅原生 UDP 隧道模式需要 (' + (cl.path || '/tmp/concord/tsubasa-client') + ')');
+
+			refs.tsubasaTbody.innerHTML = '';
+			const tunnels = Array.isArray(ts.tunnels) ? ts.tunnels : [];
+			if (tunnels.length === 0) {
+				refs.tsubasaTbody.appendChild(el('tr', null, [
+					el('td', { colSpan: 6, className: 'cd-empty', textContent: '尚未配置 Tsubasa 隧道。点击右上角「新建隧道」粘贴 tsubasa:// 链接，启用后将自动注入多订阅节点池为 [Tsubasa] 节点。' })
+				]));
+				return;
+			}
+			for (const t of tunnels) {
+				const sw = el('button', {
+					type: 'button',
+					role: 'switch',
+					className: 'cd-switch',
+					'aria-label': '启用隧道 ' + t.name,
+					'aria-checked': t.enabled ? 'true' : 'false',
+					onClick: async () => {
+						const next = !t.enabled;
+						const r = await api.saveTsubasa(Object.assign({}, t, { enabled: next, password: '' }));
+						if (r && r.ok) {
+							if (r.status) state.tsubasa = r.status;
+							renderTsubasaSection();
+							await refreshPoolData();
+							showToast((next ? '已启用' : '已停用') + '隧道「' + t.name + '」（点击热重载生效）');
+						} else {
+							showToast('切换失败：' + ((r && r.error) || '未知错误'));
+						}
+					}
+				});
+
+				const statusBadge = t.running
+					? el('span', { className: 'cd-badge cd-badge-active', textContent: '运行中 PID ' + t.pid + ' (' + fmtKB(t.rss_kb) + ')' })
+					: el('span', { className: 'cd-badge', textContent: t.enabled ? '待启动/未运行' : '已停用' });
+
+				const modeBadge = el('span', {
+					className: 'cd-badge',
+					textContent: t.mode === 'udp_tunnel' ? 'UDP 隧道' : 'Yamabiko 节点池'
+				});
+
+				const protoTag = (t.transport || 'udp').toUpperCase() + (t.look ? ('/' + t.look.toUpperCase()) : '/OBFS') + (t.fec ? ' FEC' : '') + ' x' + (t.paths || 4);
+
+				refs.tsubasaTbody.appendChild(el('tr', null, [
+					el('td', null, [
+						el('strong', { textContent: t.name }),
+						el('div', { className: 'cd-row-hint', textContent: protoTag })
+					]),
+					el('td', null, [modeBadge]),
+					el('td', null, [
+						el('div', { className: 'cd-num', textContent: t.server }),
+						el('div', { className: 'cd-row-hint cd-num', textContent: '127.0.0.1:' + t.listen_port })
+					]),
+					el('td', null, [statusBadge]),
+					el('td', null, [sw]),
+					el('td', null, [
+						el('div', { className: 'cd-chip-row' }, [
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-sand cd-btn-sm',
+								textContent: '编辑',
+								onClick: () => openTsubasaModal(t)
+							}),
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-sand cd-btn-sm',
+								textContent: '日志',
+								onClick: () => openTsubasaLogModal(t)
+							}),
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-danger cd-btn-sm',
+								textContent: '删除',
+								onClick: async () => {
+									if (!window.confirm('确定删除 Tsubasa 隧道「' + t.name + '」吗？')) return;
+									const r = await api.deleteTsubasa(t.id);
+									if (r && r.ok) {
+										if (r.status) state.tsubasa = r.status;
+										renderTsubasaSection();
+										await refreshPoolData();
+										showToast('已删除隧道「' + t.name + '」（重载服务后彻底停止）');
+									} else {
+										showToast('删除失败：' + ((r && r.error) || '未知错误'));
+									}
+								}
+							})
+						])
+					])
+				]));
+			}
+		};
+
+		const refreshTsubasa = async () => {
+			const ts = await api.tsubasaStatus().catch(() => null);
+			if (ts) {
+				state.tsubasa = ts;
+				renderTsubasaSection();
+			}
+		};
+
+		const dlYamabikoBtn = el('button', {
+			type: 'button',
+			className: 'cd-btn cd-btn-primary cd-btn-sm',
+			textContent: '下载 yamabiko',
+			onClick: () => downloadTsubasaBin('yamabiko', dlYamabikoBtn)
+		});
+		const dlClientBtn = el('button', {
+			type: 'button',
+			className: 'cd-btn cd-btn-sand cd-btn-sm',
+			textContent: '下载 tsubasa-client',
+			onClick: () => downloadTsubasaBin('client', dlClientBtn)
+		});
+
+		const tsubasaCard = el('section', { className: 'cd-card' }, [
+			el('div', { className: 'cd-card-head' }, [
+				el('div', null, [
+					el('h2', { className: 'cd-card-title', textContent: 'Tsubasa 抗丢包隧道（Yamabiko 旁挂）' }),
+					el('p', { className: 'cd-card-desc', textContent: '零魔改内核集成 Tsubasa (FEC + 多路径抗丢包)。以 nogroup 权限独立运行并自动绕过 nftables 防回环；启用的 Yamabiko 隧道自动注入节点池为 [Tsubasa] 节点。' })
+				]),
+				el('div', { className: 'cd-chip-row' }, [
+					el('button', {
+						type: 'button',
+						className: 'cd-btn cd-btn-sand cd-btn-sm',
+						textContent: '刷新状态',
+						onClick: refreshTsubasa
+					}),
+					el('button', {
+						type: 'button',
+						className: 'cd-btn cd-btn-primary cd-btn-sm',
+						textContent: '新建隧道',
+						onClick: () => openTsubasaModal(null)
+					})
+				])
+			]),
+			el('div', { className: 'cd-list', style: 'margin-bottom:12px' }, [
+				el('div', { className: 'cd-row' }, [
+					el('div', { className: 'cd-row-info' }, [
+						el('span', { className: 'cd-row-label', textContent: '程序存放模式' }),
+						el('span', { className: 'cd-row-hint', textContent: 'MT7981 等小闪存设备推荐使用内存模式 (/tmp/concord)' })
+					]),
+					tsubasaStorageBtn
+				]),
+				el('div', { className: 'cd-row' }, [
+					el('div', { className: 'cd-row-info' }, [
+						el('span', { className: 'cd-row-label', textContent: 'Yamabiko 代理客户端（推荐）' }),
+						refs.tsubasaYamabikoMeta
+					]),
+					el('div', { className: 'cd-chip-row' }, [
+						dlYamabikoBtn,
+						el('button', {
+							type: 'button',
+							className: 'cd-btn cd-btn-sand cd-btn-sm',
+							textContent: '本地上传',
+							onClick: () => { tsubasaUploadKind = 'yamabiko'; refs.tsubasaFileInput.click(); }
+						})
+					])
+				]),
+				el('div', { className: 'cd-row' }, [
+					el('div', { className: 'cd-row-info' }, [
+						el('span', { className: 'cd-row-label', textContent: 'Tsubasa-Client 原生 UDP 客户端（可选）' }),
+						refs.tsubasaClientMeta
+					]),
+					el('div', { className: 'cd-chip-row' }, [
+						dlClientBtn,
+						el('button', {
+							type: 'button',
+							className: 'cd-btn cd-btn-sand cd-btn-sm',
+							textContent: '本地上传',
+							onClick: () => { tsubasaUploadKind = 'client'; refs.tsubasaFileInput.click(); }
+						})
+					])
+				])
+			]),
+			refs.tsubasaFileInput,
+			refs.tsubasaUploadStatus,
+			el('div', { className: 'cd-table-wrap', style: 'margin-top:12px' }, [
+				el('table', { className: 'cd-table' }, [
+					el('thead', null, [
+						el('tr', null, [
+							el('th', { textContent: '隧道名称' }),
+							el('th', { textContent: '工作模式' }),
+							el('th', { textContent: '远端与本地端口' }),
+							el('th', { textContent: '运行状态' }),
+							el('th', { textContent: '启用' }),
+							el('th', { textContent: '操作' })
+						])
+					]),
+					refs.tsubasaTbody
+				])
+			])
+		]);
+
 		const newLocalName = el('input', { type: 'text', className: 'cd-input cd-input-compact', placeholder: '新建文件名，如 local.yaml' });
 		refs.profileModeSpan = el('span', { textContent: optionLabel('profile_mode', state.profileMode) });
 		const profileModeBtn = el('button', {
@@ -2727,6 +3450,8 @@ return view.extend({
 						])
 					])
 				]),
+
+				tsubasaCard,
 
 				el('section', { className: 'cd-card' }, [
 					el('div', { className: 'cd-card-head' }, [
@@ -3245,6 +3970,8 @@ return view.extend({
 		root.appendChild(refs.conflictBanner);
 		for (const t of TABS) root.appendChild(panels[t.id]);
 		root.appendChild(groupModalBackdrop);
+		root.appendChild(tsubasaModalBackdrop);
+		root.appendChild(tsubasaLogBackdrop);
 		root.appendChild(sheetBackdrop);
 		root.appendChild(toast);
 
@@ -3253,6 +3980,7 @@ return view.extend({
 		applyStatusToDom(initialStatus);
 		renderCustomGroupsTable();
 		renderProfilesTables();
+		renderTsubasaSection();
 		loadIntoEditor('mixin', '', 'mixin.yaml');
 		if (state.tab === 'proxies') {
 			loadProxies();

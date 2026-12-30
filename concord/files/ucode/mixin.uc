@@ -9,6 +9,7 @@ import { readfile, writefile, access } from 'fs';
 import { cursor } from 'uci';
 import { uci_bool, uci_int, uci_array, yaml_quote } from '/etc/concord/ucode/include.uc';
 import { build_pool_yaml_sections } from '/etc/concord/ucode/pool.uc';
+import { collect_tsubasa_bypass } from '/etc/concord/ucode/tsubasa_render.uc';
 
 const srcPath = ARGV[0];
 const dstPath = ARGV[1];
@@ -90,6 +91,16 @@ const route_cn = uci.get('concord', 'shunt', 'route_cn') || 'DIRECT';
 const route_default = uci.get('concord', 'shunt', 'route_default') || 'FOLLOW';
 const direct_domains = uci_array(uci.get('concord', 'shunt', 'direct_domains'));
 const direct_ips = uci_array(uci.get('concord', 'shunt', 'direct_ips'));
+const tsubasaBypass = collect_tsubasa_bypass(uci);
+for (let td in (tsubasaBypass.domains || [])) {
+	if (index(direct_domains, td) < 0) push(direct_domains, td);
+}
+for (let ti4 in (tsubasaBypass.ips4 || [])) {
+	if (index(direct_ips, ti4) < 0) push(direct_ips, ti4);
+}
+for (let ti6 in (tsubasaBypass.ips6 || [])) {
+	if (index(direct_ips, ti6) < 0) push(direct_ips, ti6);
+}
 const proxy_domains = uci_array(uci.get('concord', 'shunt', 'proxy_domains'));
 const custom_rules = uci_array(uci.get('concord', 'shunt', 'custom_rule'));
 // Optional node-name exclusion keywords (case-insensitive substring match).
@@ -1272,6 +1283,12 @@ if (use_tun) {
 const fakeIpFilterOut = [];
 const fakeIpFilterSeen = {};
 for (let f in fake_ip_filter) addFakeIpFilterEntry(fakeIpFilterOut, fakeIpFilterSeen, f);
+if (overwrite_dns && dns_mode == 'fake-ip') {
+	for (let td in (tsubasaBypass.domains || [])) {
+		addFakeIpFilterEntry(fakeIpFilterOut, fakeIpFilterSeen, td);
+		addFakeIpFilterEntry(fakeIpFilterOut, fakeIpFilterSeen, `+.${td}`);
+	}
+}
 if (overwrite_dns && dns_mode == 'fake-ip'
 		&& (bypass_china_ip || bypass_china_ip6 || (shunt_enabled && lc(route_cn) == 'direct'))) {
 	addFakeIpFilterEntry(fakeIpFilterOut, fakeIpFilterSeen, 'geosite:cn');

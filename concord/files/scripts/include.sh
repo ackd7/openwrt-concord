@@ -11,6 +11,7 @@ SCRIPTS_DIR="$HOME_DIR/scripts"
 UCODE_DIR="$HOME_DIR/ucode"
 
 RUN_DIR="/var/run/concord"
+TSUBASA_RUN_DIR="$RUN_DIR/tsubasa"
 RUN_HOME_DIR="/tmp/concord/home"
 RUN_PROFILE_PATH="$RUN_DIR/runtime.yaml"
 PID_FILE_PATH="$RUN_DIR/concord.pid"
@@ -26,8 +27,10 @@ DEBUG_LOG_PATH="$LOG_DIR/debug.log"
 
 MIXIN_UC="$UCODE_DIR/mixin.uc"
 HIJACK_UT="$UCODE_DIR/hijack.ut"
+TSUBASA_RENDER_UC="$UCODE_DIR/tsubasa_render.uc"
 FIREWALL_INCLUDE_SH="$SCRIPTS_DIR/firewall_include.sh"
 CORE_MANAGER_SH="$SCRIPTS_DIR/core_manager.sh"
+TSUBASA_MANAGER_SH="$SCRIPTS_DIR/tsubasa_manager.sh"
 
 concord_log() {
 	local tag="$1"
@@ -95,7 +98,7 @@ concord_geodata_sync_to_run() {
 }
 
 concord_prepare_dirs() {
-	mkdir -p "$PROFILES_DIR" "$SUBSCRIPTIONS_DIR" "$NFTABLES_DIR" "$RUN_DIR" "$RUN_HOME_DIR" "$LOG_DIR" /tmp/concord
+	mkdir -p "$PROFILES_DIR" "$SUBSCRIPTIONS_DIR" "$NFTABLES_DIR" "$RUN_DIR" "$TSUBASA_RUN_DIR" "$RUN_HOME_DIR" "$LOG_DIR" /tmp/concord
 	[ -f "$APP_LOG_PATH" ] || touch "$APP_LOG_PATH"
 	[ -f "$CORE_LOG_PATH" ] || touch "$CORE_LOG_PATH"
 	# Restore /etc/concord/geodata files to RAM run home, or migrate current tmpfs
