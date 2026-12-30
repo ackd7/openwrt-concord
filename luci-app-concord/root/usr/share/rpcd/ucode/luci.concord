@@ -5,9 +5,9 @@
 
 import { access, lsdir, readfile, writefile, unlink, popen, stat, statvfs } from 'fs';
 import { cursor } from 'uci';
-import { shellquote, get_process_rss_kb, read_tail, uci_bool, uci_array } from '/etc/concord/ucode/include.uc';
+import { shellquote, get_process_rss_kb, read_tail, uci_bool, uci_int, uci_array } from '/etc/concord/ucode/include.uc';
 import { collect_pool_nodes, load_custom_groups, resolve_all_groups } from '/etc/concord/ucode/pool.uc';
-import { load_tsubasa_tunnels, parse_tsubasa_link } from '/etc/concord/ucode/tsubasa_render.uc';
+import { load_tsubasa_tunnels, parse_tsubasa_link, read_sub_tunnels_manifest } from '/etc/concord/ucode/tsubasa_render.uc';
 
 const PROFILES_DIR = '/etc/concord/profiles';
 const SUBS_DIR = '/etc/concord/subscriptions';
@@ -145,12 +145,40 @@ function build_tsubasa_status(uci) {
 			rss_kb: proc.rss_kb
 		});
 	}
+	const subRaw = read_sub_tunnels_manifest();
+	const outSub = [];
+	for (let i = 0; i < length(subRaw); i++) {
+		const st = subRaw[i];
+		const proc = get_tsubasa_proc_info(st.id || '');
+		push(outSub, {
+			id: st.id || '',
+			name: st.name || '',
+			raw_name: st.raw_name || st.name || '',
+			source_id: st.source_id || '',
+			source_name: st.source_name || '',
+			mode: 'yamabiko_socks',
+			server: st.server || '',
+			listen_port: st.listen_port || 0,
+			transport: st.transport || 'udp',
+			look: st.look || '',
+			fec: st.fec !== false,
+			paths: st.paths || 4,
+			streams_udp: !!st.streams_udp,
+			active: !!st.active,
+			skipped_reason: st.skipped_reason || '',
+			running: proc.running,
+			pid: proc.pid,
+			rss_kb: proc.rss_kb
+		});
+	}
 	return {
 		bin_storage: c.get('concord', 'tsubasa', 'bin_storage') || 'tmpfs',
 		auto_download: uci_bool(c.get('concord', 'tsubasa', 'auto_download'), true),
+		max_sub_tunnels: max(0, min(16, uci_int(c.get('concord', 'tsubasa', 'max_sub_tunnels'), 4))),
 		yamabiko: get_tsubasa_bin_info(c, 'yamabiko'),
 		client: get_tsubasa_bin_info(c, 'client'),
-		tunnels: outTunnels
+		tunnels: outTunnels,
+		sub_tunnels: outSub
 	};
 }
 
@@ -919,9 +947,10 @@ const methods = {
 	},
 
 	save_tsubasa_settings: {
-		args: { bin_storage: 'tmpfs', auto_download: true },
+		args: { bin_storage: 'tmpfs', auto_download: true, max_sub_tunnels: 4 },
 		call: function(req) {
 			const storage = req.args?.bin_storage == 'persistent' ? 'persistent' : 'tmpfs';
+			const maxSub = max(0, min(16, int(req.args?.max_sub_tunnels ?? 4)));
 			const uci = cursor();
 			uci.load('concord');
 			uci.set('concord', 'tsubasa', 'tsubasa_settings');
@@ -929,6 +958,7 @@ const methods = {
 			uci.set('concord', 'tsubasa', 'yamabiko_path', storage == 'persistent' ? '/usr/bin/yamabiko' : '/tmp/concord/yamabiko');
 			uci.set('concord', 'tsubasa', 'client_path', storage == 'persistent' ? '/usr/bin/tsubasa-client' : '/tmp/concord/tsubasa-client');
 			uci.set('concord', 'tsubasa', 'auto_download', req.args?.auto_download !== false ? '1' : '0');
+			uci.set('concord', 'tsubasa', 'max_sub_tunnels', '' + maxSub);
 			uci.commit('concord');
 			delete cached_tsubasa_ver.yamabiko;
 			delete cached_tsubasa_ver.client;

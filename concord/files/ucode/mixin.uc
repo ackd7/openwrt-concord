@@ -8,8 +8,8 @@
 import { readfile, writefile, access } from 'fs';
 import { cursor } from 'uci';
 import { uci_bool, uci_int, uci_array, yaml_quote } from '/etc/concord/ucode/include.uc';
-import { build_pool_yaml_sections } from '/etc/concord/ucode/pool.uc';
-import { collect_tsubasa_bypass } from '/etc/concord/ucode/tsubasa_render.uc';
+import { build_pool_yaml_sections, translate_single_profile_tsubasa } from '/etc/concord/ucode/pool.uc';
+import { collect_tsubasa_bypass, write_sub_tunnels_manifest } from '/etc/concord/ucode/tsubasa_render.uc';
 
 const srcPath = ARGV[0];
 const dstPath = ARGV[1];
@@ -33,7 +33,9 @@ const core_only = uci_bool(uci.get('concord', 'config', 'core_only'), false);
 const mixin_enabled = uci_bool(uci.get('concord', 'mixin', 'enabled'), true);
 
 if (!isPoolMode && !mixin_enabled) {
-	writefile(dstPath, raw);
+	const tr = translate_single_profile_tsubasa(raw, uci);
+	write_sub_tunnels_manifest(tr.sub_tunnels);
+	writefile(dstPath, tr.raw);
 	exit(0);
 }
 
@@ -91,16 +93,6 @@ const route_cn = uci.get('concord', 'shunt', 'route_cn') || 'DIRECT';
 const route_default = uci.get('concord', 'shunt', 'route_default') || 'FOLLOW';
 const direct_domains = uci_array(uci.get('concord', 'shunt', 'direct_domains'));
 const direct_ips = uci_array(uci.get('concord', 'shunt', 'direct_ips'));
-const tsubasaBypass = collect_tsubasa_bypass(uci);
-for (let td in (tsubasaBypass.domains || [])) {
-	if (index(direct_domains, td) < 0) push(direct_domains, td);
-}
-for (let ti4 in (tsubasaBypass.ips4 || [])) {
-	if (index(direct_ips, ti4) < 0) push(direct_ips, ti4);
-}
-for (let ti6 in (tsubasaBypass.ips6 || [])) {
-	if (index(direct_ips, ti6) < 0) push(direct_ips, ti6);
-}
 const proxy_domains = uci_array(uci.get('concord', 'shunt', 'proxy_domains'));
 const custom_rules = uci_array(uci.get('concord', 'shunt', 'custom_rule'));
 // Optional node-name exclusion keywords (case-insensitive substring match).
@@ -112,9 +104,25 @@ const use_tproxy = !core_only && proxy_enabled && (tcp_mode == 'tproxy' || udp_m
 const use_tun = !core_only && proxy_enabled && (tcp_mode == 'tun' || udp_mode == 'tun');
 
 // Extract proxy-groups defined in the source YAML (or custom pool groups in --pool mode)
-// so we never emit a rule targeting a non-existent group
+// so we never emit a rule targeting a non-existent group. Also translate any embedded
+// `type: tsubasa` / `type: yamabiko` / `tsubasa://` subscription nodes to local socks5.
 const poolResult = isPoolMode ? build_pool_yaml_sections(uci) : null;
-const lines = isPoolMode ? [] : split(replace(raw, /\r\n/g, '\n'), '\n');
+const singleResult = isPoolMode ? null : translate_single_profile_tsubasa(raw, uci);
+const activeSubTunnels = isPoolMode ? (poolResult ? poolResult.sub_tunnels : []) : (singleResult ? singleResult.sub_tunnels : []);
+write_sub_tunnels_manifest(activeSubTunnels);
+
+const tsubasaBypass = collect_tsubasa_bypass(uci, activeSubTunnels);
+for (let td in (tsubasaBypass.domains || [])) {
+	if (index(direct_domains, td) < 0) push(direct_domains, td);
+}
+for (let ti4 in (tsubasaBypass.ips4 || [])) {
+	if (index(direct_ips, ti4) < 0) push(direct_ips, ti4);
+}
+for (let ti6 in (tsubasaBypass.ips6 || [])) {
+	if (index(direct_ips, ti6) < 0) push(direct_ips, ti6);
+}
+
+const lines = isPoolMode ? [] : split(replace(singleResult ? singleResult.raw : raw, /\r\n/g, '\n'), '\n');
 const validTargets = { 'DIRECT': true, 'REJECT': true, 'PASS': true };
 let firstGroup = '';
 if (isPoolMode && poolResult) {
@@ -830,6 +838,12 @@ function nextTopLevelKey(lines, start) {
 	return end;
 }
 
+function sliceLines(lines, from, to) {
+	const out = [];
+	for (let i = from; i < to; i++) push(out, lines[i]);
+	return out;
+}
+
 // Filter top-level `proxies:` (block or inline) and report excluded node names.
 function filterTopLevelProxies(lines, start, km) {
 	const line = lines[start];
@@ -865,12 +879,6 @@ function filterTopLevelProxies(lines, start, km) {
 	for (let i = 0; i < length(seq.preamble); i++) push(out, seq.preamble[i]);
 	for (let i = 0; i < length(kept); i++) push(out, kept[i]);
 	return { next: end, lines: out };
-}
-
-function sliceLines(lines, from, to) {
-	const out = [];
-	for (let i = from; i < to; i++) push(out, lines[i]);
-	return out;
 }
 
 // Filter top-level `proxy-groups:` (block or inline). Group names, order and

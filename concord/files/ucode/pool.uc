@@ -5,7 +5,14 @@
 
 import { access, readfile, stat } from 'fs';
 import { uci_bool, uci_int, uci_array, yaml_quote } from '/etc/concord/ucode/include.uc';
-import { load_tsubasa_tunnels } from '/etc/concord/ucode/tsubasa_render.uc';
+import {
+	load_tsubasa_tunnels,
+	is_tsubasa_type,
+	extract_tsubasa_links_from_text,
+	normalize_tsubasa_yaml_fields,
+	make_sub_tunnel_id,
+	build_reserved_tsubasa_ports
+} from '/etc/concord/ucode/tsubasa_render.uc';
 
 const SUBS_DIR = '/etc/concord/subscriptions';
 const PROFILES_DIR = '/etc/concord/profiles';
@@ -424,16 +431,128 @@ function makeUniqueName(sourceName, rawName, usedNames) {
 	return candidate;
 }
 
-// Extract all proxy entries from one Clash/Mihomo YAML text.
-export function extract_proxies_from_yaml(raw, sourceId, sourceName, excludePatterns, usedNames, includeYaml) {
+function flowMapAllFields(text) {
+	const inner = flowInner(trim(stripYamlComment(text)), '{', '}');
+	const pairs = splitFlowTopLevel(inner, ',');
+	const fields = {};
+	for (let i = 0; i < length(pairs); i++) {
+		const pos = findFlowColon(pairs[i]);
+		if (pos < 0) continue;
+		const key = lc(decodeYamlScalar(substr(pairs[i], 0, pos)));
+		if (length(key) > 0) fields[key] = decodeYamlScalar(substr(pairs[i], pos + 1));
+	}
+	return fields;
+}
+
+function blockItemAllFields(itemLines, seqIndent, info) {
+	if (info.flow) {
+		const first = itemLines[0];
+		const mapText = info.end > info.start
+			? substr(first, info.start, info.end - info.start + 1)
+			: substr(first, info.start);
+		return flowMapAllFields(mapText);
+	}
+	const fields = {};
+	const first = itemLines[0];
+	let p = seqIndent + 1;
+	while (p < length(first) && (substr(first, p, 1) == ' ' || substr(first, p, 1) == '\t')) p++;
+	const keyIndent = info.keyIndent;
+	for (let i = 0; i < length(itemLines); i++) {
+		const ln = itemLines[i];
+		if (i > 0 && isBlankOrComment(ln)) continue;
+		let text = '';
+		if (i == 0) {
+			if (p >= length(first)) continue;
+			text = substr(first, keyIndent);
+		} else {
+			if (leadingIndent(ln) != keyIndent) continue;
+			text = substr(ln, keyIndent);
+		}
+		const m = match(text, /^('[^']*'|"[^"]*"|[A-Za-z0-9_-]+)[ \t]*:(.*)$/);
+		if (!m) continue;
+		const key = lc(decodeYamlScalar(m[1]));
+		if (length(key) > 0) fields[key] = decodeYamlScalar(m[2]);
+	}
+	return fields;
+}
+
+function createPortAllocator(reserved) {
+	const used = {};
+	if (reserved) {
+		for (let k in reserved) used[k] = true;
+	}
+	let nextPort = 10850;
+	return () => {
+		while (nextPort <= 10999 && used['' + nextPort]) nextPort++;
+		if (nextPort > 10999) return 0;
+		const p = nextPort++;
+		used['' + p] = true;
+		return p;
+	};
+}
+
+function buildSocksYamlLines(finalName, port, streamsUdp) {
+	return [
+		`  - name: ${yaml_quote(finalName)}`,
+		'    type: socks5',
+		'    server: "127.0.0.1"',
+		`    port: ${port}`,
+		`    udp: ${streamsUdp ? 'true' : 'false'}`
+	];
+}
+
+function makeSubTsubasaNode(spec, sourceId, sourceName, finalName, rawName, port, includeYaml) {
+	const tid = make_sub_tunnel_id(sourceId, finalName, spec.server);
+	const tunnel = {
+		id: tid,
+		name: finalName,
+		raw_name: rawName,
+		source_id: sourceId,
+		source_name: sourceName,
+		mode: 'yamabiko_socks',
+		server: spec.server,
+		password: spec.password,
+		listen_port: port,
+		tun_addr: spec.tun_addr || '10.9.0.2/24',
+		transport: spec.transport || 'udp',
+		look: spec.look || '',
+		look_name: spec.look_name || '',
+		obfs: spec.obfs !== false,
+		obfs_prefix: spec.obfs_prefix || '',
+		fec: spec.fec !== false,
+		paths: spec.paths || 4,
+		streams_tcp: true,
+		streams_udp: !!spec.streams_udp,
+		extra_ips: spec.extra_ips || '',
+		active: false,
+		skipped_reason: ''
+	};
+	return {
+		name: finalName,
+		raw_name: rawName,
+		type: 'tsubasa',
+		server: '127.0.0.1',
+		port: '' + port,
+		source_id: sourceId,
+		source_name: sourceName,
+		tsubasa_spec: tunnel,
+		yaml_lines: includeYaml ? buildSocksYamlLines(finalName, port, !!spec.streams_udp) : null
+	};
+}
+
+// Extract all proxy entries from one Clash/Mihomo YAML text, OR plain/Base64 tsubasa:// URI list.
+export function extract_proxies_from_yaml(raw, sourceId, sourceName, excludePatterns, usedNames, includeYaml, allocPort) {
 	const nodes = [];
 	if (!raw || length(raw) == 0) return nodes;
 	const lines = split(replace(raw, /\r\n/g, '\n'), '\n');
 	const used = usedNames || {};
+	const nextPort = allocPort || createPortAllocator(null);
+	let foundProxiesKey = false;
 
 	for (let i = 0; i < length(lines); i++) {
 		const km = match(lines[i], /^proxies[ \t]*:(.*)$/);
 		if (!km) continue;
+		foundProxiesKey = true;
 
 		const inlineClean = trim(stripYamlComment(km[1]));
 		if (inlineClean != '') {
@@ -446,6 +565,15 @@ export function extract_proxies_from_yaml(raw, sourceId, sourceName, excludePatt
 					if (length(meta.name) == 0) continue;
 					const pref = (sourceName && length(sourceName) > 0) ? `[${sourceName}] ${meta.name}` : meta.name;
 					if (matchesGlobalExclude(meta.name, pref, excludePatterns)) continue;
+					if (is_tsubasa_type(meta.type)) {
+						const spec = normalize_tsubasa_yaml_fields(flowMapAllFields(entry));
+						if (!spec) continue;
+						const port = nextPort();
+						if (port <= 0) continue;
+						const finalName = makeUniqueName(sourceName, meta.name, used);
+						push(nodes, makeSubTsubasaNode(spec, sourceId, sourceName, finalName, meta.name, port, includeYaml));
+						continue;
+					}
 					const finalName = makeUniqueName(sourceName, meta.name, used);
 					push(nodes, {
 						name: finalName,
@@ -473,6 +601,15 @@ export function extract_proxies_from_yaml(raw, sourceId, sourceName, excludePatt
 			if (length(meta.name) == 0) continue;
 			const pref = (sourceName && length(sourceName) > 0) ? `[${sourceName}] ${meta.name}` : meta.name;
 			if (matchesGlobalExclude(meta.name, pref, excludePatterns)) continue;
+			if (is_tsubasa_type(meta.type)) {
+				const spec = normalize_tsubasa_yaml_fields(blockItemAllFields(item, seq.indent, info));
+				if (!spec) continue;
+				const port = nextPort();
+				if (port <= 0) continue;
+				const finalName = makeUniqueName(sourceName, meta.name, used);
+				push(nodes, makeSubTsubasaNode(spec, sourceId, sourceName, finalName, meta.name, port, includeYaml));
+				continue;
+			}
 			const finalName = makeUniqueName(sourceName, meta.name, used);
 			push(nodes, {
 				name: finalName,
@@ -487,7 +624,171 @@ export function extract_proxies_from_yaml(raw, sourceId, sourceName, excludePatt
 		}
 		break;
 	}
+
+	// Fallback: plain-text or Base64 tsubasa:// URI list subscription
+	if (!foundProxiesKey) {
+		const links = extract_tsubasa_links_from_text(raw);
+		for (let j = 0; j < length(links); j++) {
+			const spec = links[j];
+			const rawName = spec.name || `tsubasa-${j + 1}`;
+			const pref = (sourceName && length(sourceName) > 0) ? `[${sourceName}] ${rawName}` : rawName;
+			if (matchesGlobalExclude(rawName, pref, excludePatterns)) continue;
+			const port = nextPort();
+			if (port <= 0) continue;
+			const finalName = makeUniqueName(sourceName, rawName, used);
+			push(nodes, makeSubTsubasaNode(spec, sourceId, sourceName, finalName, rawName, port, includeYaml));
+		}
+	}
+
 	return nodes;
+};
+
+// Rewrite Tsubasa nodes in a single-profile YAML (or convert a pure tsubasa:// URI list profile)
+// so single-profile mode also works seamlessly without Concord core recognizing `type: tsubasa`.
+export function translate_single_profile_tsubasa(raw, uci) {
+	if (!raw || length(raw) == 0) return { raw: raw, sub_tunnels: [] };
+	const allocPort = createPortAllocator(build_reserved_tsubasa_ports(uci));
+	const maxSub = max(0, min(16, uci_int(uci.get('concord', 'tsubasa', 'max_sub_tunnels'), 4)));
+	const lines = split(replace(raw, /\r\n/g, '\n'), '\n');
+	const subTunnels = [];
+	let hasProxiesKey = false;
+	let rewritten = false;
+	const outLines = [];
+
+	const registerTunnel = (spec, nodeName, port) => {
+		const tid = make_sub_tunnel_id('profile', nodeName, spec.server);
+		const active = length(filter(subTunnels, (x) => x.active)) < maxSub;
+		const t = {
+			id: tid,
+			name: nodeName,
+			raw_name: nodeName,
+			source_id: 'profile',
+			source_name: '当前配置',
+			mode: 'yamabiko_socks',
+			server: spec.server,
+			password: spec.password,
+			listen_port: port,
+			tun_addr: spec.tun_addr || '10.9.0.2/24',
+			transport: spec.transport || 'udp',
+			look: spec.look || '',
+			look_name: spec.look_name || '',
+			obfs: spec.obfs !== false,
+			obfs_prefix: spec.obfs_prefix || '',
+			fec: spec.fec !== false,
+			paths: spec.paths || 4,
+			streams_tcp: true,
+			streams_udp: !!spec.streams_udp,
+			extra_ips: spec.extra_ips || '',
+			active: active,
+			skipped_reason: active ? '' : 'limit_reached'
+		};
+		push(subTunnels, t);
+		return t;
+	};
+
+	for (let i = 0; i < length(lines); i++) {
+		const line = lines[i];
+		const km = match(line, /^proxies[ \t]*:(.*)$/);
+		if (!km) {
+			push(outLines, line);
+			continue;
+		}
+		hasProxiesKey = true;
+		const inlineClean = trim(stripYamlComment(km[1]));
+		if (inlineClean != '') {
+			if (substr(inlineClean, 0, 1) == '[') {
+				const entries = splitFlowTopLevel(flowInner(inlineClean, '[', ']'), ',');
+				const nextEntries = [];
+				let localChanged = false;
+				for (let j = 0; j < length(entries); j++) {
+					const entry = trim(entries[j]);
+					if (substr(entry, 0, 1) == '{') {
+						const meta = flowMapFields(entry);
+						if (length(meta.name) > 0 && is_tsubasa_type(meta.type)) {
+							const spec = normalize_tsubasa_yaml_fields(flowMapAllFields(entry));
+							const port = spec ? allocPort() : 0;
+							if (spec && port > 0) {
+								registerTunnel(spec, meta.name, port);
+								push(nextEntries, `{name: ${yaml_quote(meta.name)}, type: socks5, server: "127.0.0.1", port: ${port}, udp: ${spec.streams_udp ? 'true' : 'false'}}`);
+								localChanged = true;
+								rewritten = true;
+								continue;
+							}
+						}
+					}
+					push(nextEntries, entry);
+				}
+				push(outLines, localChanged ? ('proxies: [' + join(', ', nextEntries) + ']') : line);
+			} else {
+				push(outLines, line);
+			}
+			continue;
+		}
+
+		const end = nextTopLevelKey(lines, i);
+		const seq = collectBlockSequence(lines, i, end);
+		if (seq == null) {
+			for (let k = i; k < end; k++) push(outLines, lines[k]);
+			i = end - 1;
+			continue;
+		}
+
+		push(outLines, line);
+		const pad = spaces(seq.indent);
+		for (let j = 0; j < length(seq.items); j++) {
+			const item = seq.items[j];
+			const info = blockItemFields(item, seq.indent);
+			const meta = info.meta;
+			if (length(meta.name) > 0 && is_tsubasa_type(meta.type)) {
+				const spec = normalize_tsubasa_yaml_fields(blockItemAllFields(item, seq.indent, info));
+				const port = spec ? allocPort() : 0;
+				if (spec && port > 0) {
+					registerTunnel(spec, meta.name, port);
+					push(outLines, `${pad}- name: ${yaml_quote(meta.name)}`);
+					push(outLines, `${pad}  type: socks5`);
+					push(outLines, `${pad}  server: "127.0.0.1"`);
+					push(outLines, `${pad}  port: ${port}`);
+					push(outLines, `${pad}  udp: ${spec.streams_udp ? 'true' : 'false'}`);
+					rewritten = true;
+					continue;
+				}
+			}
+			for (let k = 0; k < length(item); k++) push(outLines, item[k]);
+		}
+		i = end - 1;
+	}
+
+	if (!hasProxiesKey) {
+		const links = extract_tsubasa_links_from_text(raw);
+		if (length(links) > 0) {
+			const used = {};
+			const syn = [ 'proxies:' ];
+			const names = [];
+			for (let j = 0; j < length(links); j++) {
+				const spec = links[j];
+				const port = allocPort();
+				if (port <= 0) continue;
+				const finalName = makeUniqueName('', spec.name || `tsubasa-${j + 1}`, used);
+				registerTunnel(spec, finalName, port);
+				push(names, finalName);
+				const yl = buildSocksYamlLines(finalName, port, !!spec.streams_udp);
+				for (let k = 0; k < length(yl); k++) push(syn, yl[k]);
+			}
+			push(syn, '');
+			push(syn, 'proxy-groups:');
+			push(syn, '  - name: "Proxy"');
+			push(syn, '    type: select');
+			push(syn, '    proxies:');
+			for (let j = 0; j < length(names); j++) push(syn, `      - ${yaml_quote(names[j])}`);
+			push(syn, '      - DIRECT');
+			push(syn, '');
+			push(syn, 'rules:');
+			push(syn, '  - MATCH,Proxy');
+			return { raw: join('\n', syn) + '\n', sub_tunnels: subTunnels };
+		}
+	}
+
+	return { raw: rewritten ? (join('\n', outLines) + '\n') : raw, sub_tunnels: subTunnels };
 };
 
 export function load_exclude_patterns(uci) {
@@ -504,6 +805,7 @@ export function load_exclude_patterns(uci) {
 export function collect_pool_nodes(uci, includeYaml) {
 	const excludePatterns = load_exclude_patterns(uci);
 	const usedNames = {};
+	const allocPort = createPortAllocator(build_reserved_tsubasa_ports(uci));
 	const allNodes = [];
 	const sources = [];
 
@@ -518,7 +820,7 @@ export function collect_pool_nodes(uci, includeYaml) {
 			const st = stat(path);
 			if (!st || st.size <= 4 * 1024 * 1024) {
 				const raw = readfile(path) || '';
-				const extracted = extract_proxies_from_yaml(raw, sid, sname, excludePatterns, usedNames, includeYaml);
+				const extracted = extract_proxies_from_yaml(raw, sid, sname, excludePatterns, usedNames, includeYaml, allocPort);
 				count = length(extracted);
 				for (let k = 0; k < count; k++) push(allNodes, extracted[k]);
 			}
@@ -544,7 +846,7 @@ export function collect_pool_nodes(uci, includeYaml) {
 		if (downloaded) {
 			const raw = readfile(path) || '';
 			const label = replace(fn, /\.(ya?ml)$/i, '');
-			const extracted = extract_proxies_from_yaml(raw, sid, label, excludePatterns, usedNames, includeYaml);
+			const extracted = extract_proxies_from_yaml(raw, sid, label, excludePatterns, usedNames, includeYaml, allocPort);
 			count = length(extracted);
 			for (let k = 0; k < count; k++) push(allNodes, extracted[k]);
 		}
@@ -796,6 +1098,43 @@ export function build_pool_yaml_sections(uci) {
 	}
 
 	const resolved = resolve_all_groups(groups, allNodes);
+
+	// Select which subscription-imported Tsubasa nodes should run as live yamabiko sidecars:
+	// Tier 1: explicitly picked in any custom group's members
+	// Tier 2: matched by a targeted filter group (!include_all)
+	// Tier 3: matched only by an include_all group
+	// Unreferenced nodes stay dormant (0 MB RAM); total active is bounded by max_sub_tunnels.
+	const tierByName = {};
+	for (let i = 0; i < length(resolved); i++) {
+		const g = resolved[i].group;
+		const exactSet = {};
+		for (let j = 0; j < length(g.members); j++) exactSet[trim('' + g.members[j])] = true;
+		for (let j = 0; j < length(resolved[i].proxies); j++) {
+			const nm = resolved[i].proxies[j];
+			const t = exactSet[nm] ? 1 : (g.include_all ? 3 : 2);
+			if (!tierByName[nm] || t < tierByName[nm]) tierByName[nm] = t;
+		}
+	}
+
+	const maxSub = max(0, min(16, uci_int(uci.get('concord', 'tsubasa', 'max_sub_tunnels'), 4)));
+	const subTunnels = [];
+	const candidates = [];
+	for (let i = 0; i < length(allNodes); i++) {
+		const spec = allNodes[i].tsubasa_spec;
+		if (!spec) continue;
+		const tier = tierByName[spec.name] || 0;
+		spec.priority_tier = tier;
+		spec.active = false;
+		spec.skipped_reason = tier == 0 ? 'unreferenced' : 'limit_reached';
+		push(subTunnels, spec);
+		if (tier > 0) push(candidates, { spec: spec, tier: tier, ord: i });
+	}
+	sort(candidates, (a, b) => (a.tier != b.tier ? a.tier - b.tier : a.ord - b.ord));
+	for (let i = 0; i < length(candidates) && i < maxSub; i++) {
+		candidates[i].spec.active = true;
+		candidates[i].spec.skipped_reason = '';
+	}
+
 	const lines = [];
 
 	if (length(allNodes) == 0) {
@@ -837,6 +1176,7 @@ export function build_pool_yaml_sections(uci) {
 		lines: lines,
 		group_names: groupNames,
 		node_count: length(allNodes),
-		first_group: length(groupNames) > 0 ? groupNames[0] : 'DIRECT'
+		first_group: length(groupNames) > 0 ? groupNames[0] : 'DIRECT',
+		sub_tunnels: subTunnels
 	};
 };

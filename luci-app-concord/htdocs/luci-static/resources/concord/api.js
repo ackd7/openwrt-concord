@@ -135,7 +135,7 @@ const callTsubasaStatus = rpc.declare({
 const callSaveTsubasaSettings = rpc.declare({
 	object: 'luci.concord',
 	method: 'save_tsubasa_settings',
-	params: ['bin_storage', 'auto_download']
+	params: ['bin_storage', 'auto_download', 'max_sub_tunnels']
 });
 
 const callTsubasaDownload = rpc.declare({
@@ -250,7 +250,11 @@ return baseclass.extend({
 	clearLogs: () => callClearLogs(),
 	debugReport: () => callDebugReport(),
 	tsubasaStatus: () => callTsubasaStatus(),
-	saveTsubasaSettings: (bin_storage, auto_download) => callSaveTsubasaSettings(bin_storage || 'tmpfs', auto_download !== false),
+	saveTsubasaSettings: (bin_storage, auto_download, max_sub_tunnels) => callSaveTsubasaSettings(
+		bin_storage || 'tmpfs',
+		auto_download !== false,
+		max_sub_tunnels != null ? Number(max_sub_tunnels) : 4
+	),
 	tsubasaDownload: (kind, url) => callTsubasaDownload(kind || 'yamabiko', url || ''),
 	tsubasaInstallUploaded: (kind, filename) => callTsubasaInstallUploaded(kind || 'yamabiko', filename || ''),
 	tsubasaParseLink: (link) => callTsubasaParseLink(link || ''),

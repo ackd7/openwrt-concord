@@ -130,6 +130,13 @@ const PICKER_OPTIONS = {
 		{ value: '2', label: '2 条路径', desc: '双路并发抗抖动，内存与带宽开销均衡' },
 		{ value: '4', label: '4 条路径（默认推荐）', desc: '四路并发与动态选路，显著改善晚高峰丢包' },
 		{ value: '8', label: '8 条路径', desc: '高并发多路冗余，适合极端弱网环境' }
+	],
+	tsubasa_max_sub: [
+		{ value: '2', label: '最多 2 条并发（低内存 ~40MB）', desc: '适合小内存路由器，仅拉起优先级最高的 2 条订阅 Tsubasa 节点' },
+		{ value: '4', label: '最多 4 条并发（推荐 ~80MB）', desc: 'MT7981 489MB 内存推荐默认值，错峰启动防止握手峰值' },
+		{ value: '8', label: '最多 8 条并发（大内存推荐）', desc: '适合 1GB+ 内存设备或软路由' },
+		{ value: '16', label: '最多 16 条并发（高配软路由）', desc: '不限制常见订阅中的 Tsubasa 节点数量' },
+		{ value: '0', label: '关闭订阅自动拉起 (0)', desc: '订阅节点仍转译避免报错，但不自动启动旁挂进程' }
 	]
 };
 
@@ -2621,6 +2628,7 @@ return view.extend({
 		refs.tsubasaYamabikoMeta = el('span', { className: 'cd-row-hint' });
 		refs.tsubasaClientMeta = el('span', { className: 'cd-row-hint' });
 		refs.tsubasaStorageSpan = el('span', { textContent: optionLabel('tsubasa_storage', (state.tsubasa && state.tsubasa.bin_storage) || 'tmpfs') });
+		refs.tsubasaMaxSubSpan = el('span', { textContent: optionLabel('tsubasa_max_sub', String(state.tsubasa && state.tsubasa.max_sub_tunnels != null ? state.tsubasa.max_sub_tunnels : 4)) });
 		refs.tsubasaUploadMeta = el('span', { className: 'cd-row-hint' });
 		refs.tsubasaProgressFill = el('div', { className: 'cd-progress-fill' });
 		refs.tsubasaProgressBar = el('div', { className: 'cd-progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0' }, [
@@ -2705,7 +2713,8 @@ return view.extend({
 			type: 'button',
 			className: 'cd-picker-trigger',
 			onClick: () => openPicker('Tsubasa 程序存放位置', PICKER_OPTIONS.tsubasa_storage, (state.tsubasa && state.tsubasa.bin_storage) || 'tmpfs', async (v, lbl) => {
-				const r = await api.saveTsubasaSettings(v, state.tsubasa ? state.tsubasa.auto_download !== false : true);
+				const curMax = state.tsubasa && state.tsubasa.max_sub_tunnels != null ? state.tsubasa.max_sub_tunnels : 4;
+				const r = await api.saveTsubasaSettings(v, state.tsubasa ? state.tsubasa.auto_download !== false : true, curMax);
 				if (r && r.ok) {
 					refs.tsubasaStorageSpan.textContent = lbl;
 					if (r.status) state.tsubasa = r.status;
@@ -2714,6 +2723,21 @@ return view.extend({
 				}
 			})
 		}, [refs.tsubasaStorageSpan, el('span', { innerHTML: ICONS.chevron })]);
+
+		const tsubasaMaxSubBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => openPicker('订阅自动转译并发上限', PICKER_OPTIONS.tsubasa_max_sub, String(state.tsubasa && state.tsubasa.max_sub_tunnels != null ? state.tsubasa.max_sub_tunnels : 4), async (v, lbl) => {
+				const curSt = (state.tsubasa && state.tsubasa.bin_storage) || 'tmpfs';
+				const r = await api.saveTsubasaSettings(curSt, state.tsubasa ? state.tsubasa.auto_download !== false : true, Number(v));
+				if (r && r.ok) {
+					refs.tsubasaMaxSubSpan.textContent = lbl;
+					if (r.status) state.tsubasa = r.status;
+					renderTsubasaSection();
+					showToast('已更新订阅 Tsubasa 并发上限（重载服务后生效）');
+				}
+			})
+		}, [refs.tsubasaMaxSubSpan, el('span', { innerHTML: ICONS.chevron })]);
 
 		// Tsubasa Log Modal
 		let tsubLogId = '';
@@ -3112,6 +3136,7 @@ return view.extend({
 			const yb = ts.yamabiko || {};
 			const cl = ts.client || {};
 			refs.tsubasaStorageSpan.textContent = optionLabel('tsubasa_storage', ts.bin_storage || 'tmpfs');
+			refs.tsubasaMaxSubSpan.textContent = optionLabel('tsubasa_max_sub', String(ts.max_sub_tunnels != null ? ts.max_sub_tunnels : 4));
 			refs.tsubasaYamabikoMeta.textContent = yb.installed
 				? ('已安装 ' + (yb.version || 'yamabiko') + ' (' + fmtKB(yb.size_kb) + ', ' + (yb.path || '') + ')')
 				: ('未安装，点击右侧下载或手动上传 arm64/amd64 二进制 (' + (yb.path || '/tmp/concord/yamabiko') + ')');
@@ -3121,9 +3146,10 @@ return view.extend({
 
 			refs.tsubasaTbody.innerHTML = '';
 			const tunnels = Array.isArray(ts.tunnels) ? ts.tunnels : [];
-			if (tunnels.length === 0) {
+			const subTunnels = Array.isArray(ts.sub_tunnels) ? ts.sub_tunnels : [];
+			if (tunnels.length === 0 && subTunnels.length === 0) {
 				refs.tsubasaTbody.appendChild(el('tr', null, [
-					el('td', { colSpan: 6, className: 'cd-empty', textContent: '尚未配置 Tsubasa 隧道。点击右上角「新建隧道」粘贴 tsubasa:// 链接，启用后将自动注入多订阅节点池为 [Tsubasa] 节点。' })
+					el('td', { colSpan: 6, className: 'cd-empty', textContent: '尚未配置 Tsubasa 隧道。支持两种方式：直接订阅含 type: tsubasa 或 tsubasa:// 的链接（自动识别转译），或点击右上角「新建隧道」手动导入。' })
 				]));
 				return;
 			}
@@ -3206,6 +3232,44 @@ return view.extend({
 					])
 				]));
 			}
+
+			for (const st of subTunnels) {
+				const stBadge = st.running
+					? el('span', { className: 'cd-badge cd-badge-active', textContent: '运行中 PID ' + st.pid + ' (' + fmtKB(st.rss_kb) + ')' })
+					: (st.active
+						? el('span', { className: 'cd-badge', textContent: '待启动/未运行' })
+						: el('span', { className: 'cd-badge', textContent: st.skipped_reason === 'unreferenced' ? '未入组休眠 (0 MB)' : '达并发上限未启动' }));
+				const protoTag = (st.transport || 'udp').toUpperCase() + (st.look ? ('/' + st.look.toUpperCase()) : '/OBFS') + (st.fec ? ' FEC' : '') + ' x' + (st.paths || 4);
+				refs.tsubasaTbody.appendChild(el('tr', null, [
+					el('td', null, [
+						el('strong', { textContent: st.name }),
+						el('div', { className: 'cd-row-hint', textContent: protoTag })
+					]),
+					el('td', null, [
+						el('span', { className: 'cd-badge cd-badge-active', textContent: '订阅自动转译' }),
+						st.source_name ? el('div', { className: 'cd-row-hint', textContent: '来源 ' + st.source_name }) : null
+					]),
+					el('td', null, [
+						el('div', { className: 'cd-num', textContent: st.server }),
+						el('div', { className: 'cd-row-hint cd-num', textContent: '127.0.0.1:' + st.listen_port })
+					]),
+					el('td', null, [stBadge]),
+					el('td', null, [
+						el('span', { className: 'cd-row-hint', textContent: st.active ? '自动托管' : '按需休眠' })
+					]),
+					el('td', null, [
+						el('div', { className: 'cd-chip-row' }, [
+							el('button', {
+								type: 'button',
+								className: 'cd-btn cd-btn-sand cd-btn-sm',
+								textContent: '日志',
+								disabled: !st.active && !st.running,
+								onClick: () => openTsubasaLogModal(st)
+							})
+						])
+					])
+				]));
+			}
 		};
 
 		const refreshTsubasa = async () => {
@@ -3233,7 +3297,7 @@ return view.extend({
 			el('div', { className: 'cd-card-head' }, [
 				el('div', null, [
 					el('h2', { className: 'cd-card-title', textContent: 'Tsubasa 抗丢包隧道（Yamabiko 旁挂）' }),
-					el('p', { className: 'cd-card-desc', textContent: '零魔改内核集成 Tsubasa (FEC + 多路径抗丢包)。以 nogroup 权限独立运行并自动绕过 nftables 防回环；启用的 Yamabiko 隧道自动注入节点池为 [Tsubasa] 节点。' })
+					el('p', { className: 'cd-card-desc', textContent: '零魔改内核集成 Tsubasa (FEC + 多路径抗丢包)。支持自动识别订阅中的 type: tsubasa 节点与 tsubasa:// 链接并按需拉起旁挂；独立 nogroup 进程自动绕过 nftables 防回环。' })
 				]),
 				el('div', { className: 'cd-chip-row' }, [
 					el('button', {
@@ -3257,6 +3321,13 @@ return view.extend({
 						el('span', { className: 'cd-row-hint', textContent: 'MT7981 等小闪存设备推荐使用内存模式 (/tmp/concord)' })
 					]),
 					tsubasaStorageBtn
+				]),
+				el('div', { className: 'cd-row' }, [
+					el('div', { className: 'cd-row-info' }, [
+						el('span', { className: 'cd-row-label', textContent: '订阅自动转译并发上限' }),
+						el('span', { className: 'cd-row-hint', textContent: '仅拉起被策略组引用的订阅 Tsubasa 节点，优先保留精确勾选节点，防止小内存设备 OOM' })
+					]),
+					tsubasaMaxSubBtn
 				]),
 				el('div', { className: 'cd-row' }, [
 					el('div', { className: 'cd-row-info' }, [

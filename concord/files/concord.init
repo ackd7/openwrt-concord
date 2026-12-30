@@ -303,6 +303,27 @@ _tsubasa_field() {
 	ucode -e 'import { cursor } from "uci"; import { load_tsubasa_tunnels } from "/etc/concord/ucode/tsubasa_render.uc"; const u = cursor(); u.load("concord"); const ts = load_tsubasa_tunnels(u); for (let i = 0; i < length(ts); i++) { if (ts[i].id == ARGV[0]) { const v = ts[i][ARGV[1]]; print(v === true ? "1" : (v === false ? "0" : (v ?? ""))); exit(0); } } exit(1);' "$1" "$2" 2>/dev/null
 }
 
+_sub_tsubasa_sig() {
+	ucode -e 'import { get_sub_tunnels_signature } from "/etc/concord/ucode/tsubasa_render.uc"; print(get_sub_tunnels_signature());' 2>/dev/null || echo ''
+}
+
+_launch_yamabiko_procd() {
+	local tid="$1" tbin="$2" toml="$3" logf="$4" pidf="$5" pw="$6" delay="$7"
+	procd_open_instance "tsubasa_${tid}"
+	if [ "${delay:-0}" -gt 0 ] 2>/dev/null; then
+		procd_set_param command /bin/sh -c 'sleep "$1"; shift; exec "$@"' _ "$delay" "$tbin" -config "$toml" -log "$logf"
+	else
+		procd_set_param command "$tbin" -config "$toml" -log "$logf"
+	fi
+	procd_set_param file "$toml"
+	procd_set_param group nogroup
+	procd_set_param pidfile "$pidf"
+	procd_set_param respawn 3600 5 5
+	procd_set_param limits nofile="16384 16384"
+	[ -n "$pw" ] && procd_append_param env "TSUBASA_PASSWORD=${pw}"
+	procd_close_instance
+}
+
 start_tsubasa_tunnels() {
 	local storage ypath cpath auto_dl
 	config_get storage "tsubasa" "bin_storage" "tmpfs"
@@ -317,6 +338,24 @@ start_tsubasa_tunnels() {
 	fi
 
 	mkdir -p "$TSUBASA_RUN_DIR"
+	local tsubasa_idx=0
+
+	_ensure_tsubasa_bin() {
+		local kind="$1" tbin="$2" tid="$3"
+		if ! is_safe_core_path "$tbin"; then
+			concord_log "Tsubasa" "Skipping '${tid}': unsafe binary path ${tbin}."
+			return 1
+		fi
+		if [ ! -x "$tbin" ] && [ "$auto_dl" = 1 ]; then
+			concord_log "Tsubasa" "Binary missing for '${tid}' (${tbin}); auto-downloading ${kind}..."
+			"$TSUBASA_MANAGER_SH" download "$kind" >/dev/null 2>&1 || true
+		fi
+		if [ ! -x "$tbin" ]; then
+			concord_log "Tsubasa" "Skipping '${tid}': ${kind} binary not installed at ${tbin}."
+			return 1
+		fi
+		return 0
+	}
 
 	_start_one_tsubasa() {
 		local tid="$1"
@@ -334,20 +373,7 @@ start_tsubasa_tunnels() {
 			kind="yamabiko"
 			tbin="$ypath"
 		fi
-		if ! is_safe_core_path "$tbin"; then
-			concord_log "Tsubasa" "Skipping '${tid}': unsafe binary path ${tbin}."
-			return 0
-		fi
-		if [ ! -x "$tbin" ]; then
-			if [ "$auto_dl" = 1 ]; then
-				concord_log "Tsubasa" "Binary missing for '${tid}' (${tbin}); auto-downloading ${kind}..."
-				"$TSUBASA_MANAGER_SH" download "$kind" >/dev/null 2>&1 || true
-			fi
-		fi
-		if [ ! -x "$tbin" ]; then
-			concord_log "Tsubasa" "Skipping '${tid}': ${kind} binary not installed at ${tbin}."
-			return 0
-		fi
+		_ensure_tsubasa_bin "$kind" "$tbin" "$tid" || return 0
 
 		local logf="$LOG_DIR/tsubasa_${tid}.log"
 		local pidf="$TSUBASA_RUN_DIR/${tid}.pid"
@@ -380,13 +406,18 @@ start_tsubasa_tunnels() {
 
 			concord_log "Tsubasa" "Starting tsubasa-client sidecar '${tid}' on 127.0.0.1:${port:-10801}..."
 			procd_open_instance "tsubasa_${tid}"
-			procd_set_param command /bin/sh -c 'log="$1"; shift; exec "$@" >> "$log" 2>&1' _ "$logf" "$@"
+			if [ "$tsubasa_idx" -gt 0 ]; then
+				procd_set_param command /bin/sh -c 'sleep "$1"; log="$2"; shift 2; exec "$@" >> "$log" 2>&1' _ "$tsubasa_idx" "$logf" "$@"
+			else
+				procd_set_param command /bin/sh -c 'log="$1"; shift; exec "$@" >> "$log" 2>&1' _ "$logf" "$@"
+			fi
 			procd_set_param group nogroup
 			procd_set_param pidfile "$pidf"
 			procd_set_param respawn 3600 5 5
 			procd_set_param limits nofile="16384 16384"
 			[ -n "$pw" ] && procd_append_param env "TSUBASA_PASSWORD=${pw}"
 			procd_close_instance
+			tsubasa_idx=$((tsubasa_idx + 1))
 		else
 			local toml="$TSUBASA_RUN_DIR/${tid}.toml"
 			local pw check_out
@@ -399,20 +430,37 @@ start_tsubasa_tunnels() {
 				return 0
 			fi
 
-			concord_log "Tsubasa" "Starting yamabiko proxy sidecar '${tid}'..."
-			procd_open_instance "tsubasa_${tid}"
-			procd_set_param command "$tbin" -config "$toml" -log "$logf"
-			procd_set_param file "$toml"
-			procd_set_param group nogroup
-			procd_set_param pidfile "$pidf"
-			procd_set_param respawn 3600 5 5
-			procd_set_param limits nofile="16384 16384"
-			[ -n "$pw" ] && procd_append_param env "TSUBASA_PASSWORD=${pw}"
-			procd_close_instance
+			concord_log "Tsubasa" "Starting yamabiko proxy sidecar '${tid}' (delay ${tsubasa_idx}s)..."
+			_launch_yamabiko_procd "$tid" "$tbin" "$toml" "$logf" "$pidf" "$pw" "$tsubasa_idx"
+			tsubasa_idx=$((tsubasa_idx + 1))
 		fi
 	}
 
 	config_foreach _start_one_tsubasa tsubasa
+
+	# Start active subscription-imported Tsubasa tunnels (staggered by 1s to keep peak Argon2id RAM low)
+	local sub_ids stid
+	sub_ids="$(ucode -e 'import { read_sub_tunnels_manifest } from "/etc/concord/ucode/tsubasa_render.uc"; const ls = read_sub_tunnels_manifest(); for (let i = 0; i < length(ls); i++) { if (ls[i].active && ls[i].id) print(ls[i].id, "\n"); }' 2>/dev/null || true)"
+	for stid in $sub_ids; do
+		printf '%s\n' "$stid" | grep -Eq '^[A-Za-z0-9._-]+$' || continue
+		_ensure_tsubasa_bin "yamabiko" "$ypath" "$stid" || break
+		local toml="$TSUBASA_RUN_DIR/${stid}.toml"
+		local logf="$LOG_DIR/tsubasa_${stid}.log"
+		local pidf="$TSUBASA_RUN_DIR/${stid}.pid"
+		local pw check_out
+		touch "$logf"
+		if ! pw="$(ucode -e 'import { render_sub_tunnel_file } from "/etc/concord/ucode/tsubasa_render.uc"; const t = render_sub_tunnel_file(ARGV[0], ARGV[1]); if (!t) exit(1); print(t.password || "");' "$stid" "$toml" 2>/dev/null)"; then
+			concord_log "Tsubasa" "Skipping subscription tunnel '${stid}': failed to render yamabiko config."
+			continue
+		fi
+		if ! check_out="$(TSUBASA_PASSWORD="$pw" "$ypath" -check -config "$toml" </dev/null 2>&1)"; then
+			concord_log "Tsubasa" "Skipping subscription tunnel '${stid}': yamabiko -check failed: ${check_out}"
+			continue
+		fi
+		concord_log "Tsubasa" "Starting subscription yamabiko sidecar '${stid}' (delay ${tsubasa_idx}s)..."
+		_launch_yamabiko_procd "$stid" "$ypath" "$toml" "$logf" "$pidf" "$pw" "$tsubasa_idx"
+		tsubasa_idx=$((tsubasa_idx + 1))
+	done
 }
 
 start_service() {
@@ -710,7 +758,7 @@ cleanup() {
 	fi
 
 	rm -f "$STARTED_FLAG_PATH" "$HIJACKED_FLAG_PATH" "$HIJACK_STATE_PATH"
-	rm -f "$TSUBASA_RUN_DIR"/*.pid "$TSUBASA_RUN_DIR"/*.toml 2>/dev/null || true
+	rm -f "$TSUBASA_RUN_DIR"/*.pid "$TSUBASA_RUN_DIR"/*.toml "$TSUBASA_RUN_DIR"/sub_tunnels.json 2>/dev/null || true
 
 	if [ "$clear_stop" = 1 ]; then
 		: > "$APP_LOG_PATH"
@@ -745,21 +793,28 @@ reload_service() {
 		fast_ok=1
 	fi
 
+	local prev_sub_sig next_sub_sig
+	prev_sub_sig="$(_sub_tsubasa_sig)"
 	if [ "$fast_ok" = 1 ] && prepare_runtime_profile "$profile"; then
-		local bin
-		bin="$(concord_resolve_binary)"
-		if is_safe_core_path "$bin" && { [ "$test_prof" != 1 ] || LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" "$bin" -t -c "$RUN_PROFILE_PATH" </dev/null >/dev/null 2>&1; }; then
-			kill -HUP "$(cat "$PID_FILE_PATH")" 2>/dev/null || true
-			# Atomically refresh nftables rules (zero-gap kernel transaction after nft -c)
-			local tmp_nft="/tmp/concord/reload.nft.$$"
-			if utpl -S "$HIJACK_UT" > "$tmp_nft" && nft -c -f "$tmp_nft" && nft -f "$tmp_nft"; then
+		next_sub_sig="$(_sub_tsubasa_sig)"
+		if [ "$prev_sub_sig" = "$next_sub_sig" ]; then
+			local bin
+			bin="$(concord_resolve_binary)"
+			if is_safe_core_path "$bin" && { [ "$test_prof" != 1 ] || LD_LIBRARY_PATH="$(dirname "$bin"):/usr/lib:/lib" "$bin" -t -c "$RUN_PROFILE_PATH" </dev/null >/dev/null 2>&1; }; then
+				kill -HUP "$(cat "$PID_FILE_PATH")" 2>/dev/null || true
+				# Atomically refresh nftables rules (zero-gap kernel transaction after nft -c)
+				local tmp_nft="/tmp/concord/reload.nft.$$"
+				if utpl -S "$HIJACK_UT" > "$tmp_nft" && nft -c -f "$tmp_nft" && nft -f "$tmp_nft"; then
+					rm -f "$tmp_nft"
+					sync_cron
+					concord_log "App" "Fast reloaded via SIGHUP."
+					return 0
+				fi
 				rm -f "$tmp_nft"
-				sync_cron
-				concord_log "App" "Fast reloaded via SIGHUP."
-				return 0
+				concord_log "Proxy" "Fast reload nftables refresh failed; falling back to full restart."
 			fi
-			rm -f "$tmp_nft"
-			concord_log "Proxy" "Fast reload nftables refresh failed; falling back to full restart."
+		else
+			concord_log "Tsubasa" "Subscription Tsubasa tunnels changed; performing full restart to sync sidecars."
 		fi
 	fi
 
