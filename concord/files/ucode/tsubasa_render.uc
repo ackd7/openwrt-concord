@@ -4,12 +4,13 @@
 
 'use strict';
 
-import { readfile, writefile, chmod, mkdir, access } from 'fs';
+import { readfile, writefile, chmod, mkdir, access, stat, popen, unlink } from 'fs';
 import { sha256 } from 'digest';
 import { cursor } from 'uci';
-import { uci_bool, uci_int } from '/etc/concord/ucode/include.uc';
+import { uci_bool, uci_int, shellquote, yaml_quote } from '/etc/concord/ucode/include.uc';
 
 export const SUB_TUNNELS_MANIFEST = '/var/run/concord/tsubasa/sub_tunnels.json';
+const CORE_CAPS_CACHE = '/var/run/concord/core_caps.json';
 
 export function is_tsubasa_type(t) {
 	const k = lc(trim('' + (t ?? '')));
@@ -124,13 +125,17 @@ export function parse_tsubasa_link(raw) {
 	let obfs_prefix = '';
 	if (length(look) > 0) {
 		obfs = false;
-	} else if (obfsParam == '0' || lc(obfsParam) == 'false' || lc(obfsParam) == 'off') {
+	} else if (obfsParam == '0' || lc(obfsParam) == 'false' || lc(obfsParam) == 'off' || lc(obfsParam) == 'none') {
 		obfs = false;
-	} else if (lc(obfsParam) == 'tls' || lc(obfsParam) == 'none') {
+	} else if (lc(obfsParam) == 'tls') {
 		obfs = true;
-		obfs_prefix = lc(obfsParam);
+		obfs_prefix = 'tls';
+	} else if (lc(obfsParam) == 'plain') {
+		obfs = true;
+		obfs_prefix = '';
 	}
 
+	const helloRaw = lc(trim(params.hello || ''));
 	return {
 		name: trim(frag),
 		server: join(',', servers),
@@ -138,14 +143,155 @@ export function parse_tsubasa_link(raw) {
 		tun_addr: params['tun-addr'] || params.tun_addr || '10.9.0.2/24',
 		transport: params.transport || 'udp',
 		look: look,
-		look_name: params['look-name'] || params.look_name || '',
+		look_name: params.sni || params['look-name'] || params.look_name || '',
+		hello: helloRaw == 'browser' ? 'browser' : '',
 		obfs: obfs,
 		obfs_prefix: obfs_prefix,
 		fec: params.fec == null ? true : (params.fec != '0' && lc(params.fec) != 'false'),
+		pq: params.pq == null ? true : (params.pq != '0' && lc(params.pq) != 'false'),
+		mtu: max(0, min(9000, int(params.mtu) || 0)),
+		keepalive: max(0, min(3600, int(params.keepalive) || 0)),
 		paths: max(1, min(8, int(params.paths) || 4)),
+		via: trim(params.via || ''),
 		streams_tcp: true,
-		streams_udp: params.udp == '1' || lc(params.udp || '') == 'true'
+		streams_udp: params.udp == null ? true : (params.udp == '1' || lc(params.udp || '') == 'true')
 	};
+};
+
+// Split a single endpoint "host:port" or "[ipv6]:port" into { host, port } (port=0 if invalid or range)
+export function split_endpoint_host_port(ep) {
+	const s = trim('' + (ep ?? ''));
+	if (length(s) == 0) return { host: '', port: 0 };
+	let host = '';
+	let portStr = '';
+	if (substr(s, 0, 1) == '[') {
+		const rb = index(s, ']');
+		if (rb <= 1) return { host: '', port: 0 };
+		host = substr(s, 1, rb - 1);
+		if (rb + 1 < length(s) && substr(s, rb + 1, 1) == ':') {
+			portStr = substr(s, rb + 2);
+		}
+	} else {
+		const colon = rindex(s, ':');
+		if (colon > 0 && index(s, ':') == colon) {
+			host = trim(substr(s, 0, colon));
+			portStr = trim(substr(s, colon + 1));
+		} else {
+			host = s;
+		}
+	}
+	if (!match(portStr, /^[0-9]{1,5}$/)) return { host: host, port: 0 };
+	const p = int(portStr);
+	if (p < 1 || p > 65535) return { host: host, port: 0 };
+	return { host: host, port: p };
+};
+
+// Check whether a Tsubasa tunnel spec can run natively inside ackd7/concord Rust core.
+export function can_use_native_tsubasa(spec) {
+	if (!spec) return false;
+	if (length(trim('' + (spec.password || ''))) == 0) return false;
+	const tr = lc(trim('' + (spec.transport || 'udp')));
+	if (tr != '' && tr != 'udp') return false;
+	const lk = lc(trim('' + (spec.look || '')));
+	if (lk != '' && lk != 'none' && lk != 'quic') return false;
+	if (length(trim('' + (spec.via || ''))) > 0) return false;
+	const firstEp = trim(split('' + (spec.server || ''), ',')[0] || '');
+	const hp = split_endpoint_host_port(firstEp);
+	return length(hp.host) > 0 && hp.port > 0;
+};
+
+// Probe installed Concord binary (cached by path|mtime|size) for native `type: tsubasa` support.
+export function detect_core_native_tsubasa(uci) {
+	const storage = uci.get('concord', 'config', 'core_storage') || 'tmpfs';
+	let bin = uci.get('concord', 'config', 'core_path') || '';
+	if (!bin) bin = storage == 'persistent' ? '/usr/bin/concord' : '/tmp/concord/concord';
+	if (!access(bin, 'x')) return false;
+	const st = stat(bin);
+	if (!st || st.type != 'file') return false;
+	const key = `${bin}|${st.mtime || 0}|${st.size || 0}`;
+
+	if (access(CORE_CAPS_CACHE, 'r')) {
+		try {
+			const cached = json(readfile(CORE_CAPS_CACHE) || '');
+			if (cached && cached.key == key && type(cached.native_tsubasa) == 'bool') {
+				return cached.native_tsubasa;
+			}
+		} catch (e) {}
+	}
+
+	mkdir('/tmp/concord');
+	const probePath = '/tmp/concord/cap_tsubasa_probe.yaml';
+	const probeYaml = 'proxies:\n  - name: tsubasa-cap\n    type: tsubasa\n    server: 127.0.0.1\n    port: 15300\n    password: cap\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - tsubasa-cap\nrules:\n  - MATCH,Proxy\n';
+	let supported = false;
+	if (writefile(probePath, probeYaml) != null) {
+		const dir = replace(bin, /\/[^\/]+$/, '') || '/';
+		const p = popen(`LD_LIBRARY_PATH=${shellquote(dir + ':/usr/lib:/lib')} ${shellquote(bin)} -t -c ${shellquote(probePath)} </dev/null 2>&1`);
+		if (p) {
+			const out = trim(p.read('all') || '');
+			const rc = p.close();
+			if (rc == 0) {
+				try {
+					const parsed = json(out);
+					supported = parsed != null && (!parsed.warnings || length(parsed.warnings) == 0);
+				} catch (e) {
+					supported = index(lc(out), 'tsubasa') < 0 && index(lc(out), 'error') < 0;
+				}
+			}
+		}
+		unlink(probePath);
+	}
+
+	mkdir('/var/run/concord');
+	writefile(CORE_CAPS_CACHE, sprintf('%J\n', { key: key, native_tsubasa: supported }));
+	return supported;
+};
+
+export function resolve_tsubasa_engine(uci) {
+	const raw = lc(trim('' + (uci.get('concord', 'tsubasa', 'engine') || 'auto')));
+	const engine = index(['auto', 'native', 'sidecar'], raw) >= 0 ? raw : 'auto';
+	const coreNative = detect_core_native_tsubasa(uci);
+	const useNative = engine == 'native' ? true : (engine == 'sidecar' ? false : coreNative);
+	return { engine: engine, core_native: coreNative, use_native: useNative };
+};
+
+export function is_manual_tunnel_native(t, eng) {
+	if (!t || t.mode == 'udp_tunnel') return false;
+	if (!can_use_native_tsubasa(t)) return false;
+	if (t.mode == 'native_core') return eng.core_native || eng.engine == 'native';
+	return eng.use_native;
+};
+
+// Render a native ackd7/concord `type: tsubasa` YAML proxy block matching crates/config/src/proxy/parse/tsubasa.rs.
+export function render_native_tsubasa_yaml(finalName, spec) {
+	const firstEp = trim(split('' + (spec.server || ''), ',')[0] || '');
+	const hp = split_endpoint_host_port(firstEp);
+	const lines = [
+		`  - name: ${yaml_quote(finalName)}`,
+		'    type: tsubasa',
+		`    server: ${yaml_quote(hp.host)}`,
+		`    port: ${hp.port}`,
+		`    password: ${yaml_quote(spec.password || '')}`,
+		`    udp: ${spec.streams_udp ? 'true' : 'false'}`,
+		'    transport: udp'
+	];
+	const lk = lc(trim('' + (spec.look || '')));
+	if (lk == 'quic') {
+		push(lines, '    look: quic');
+		const sni = trim('' + (spec.look_name || ''));
+		if (length(sni) > 0) push(lines, `    sni: ${yaml_quote(sni)}`);
+		if (lc(trim('' + (spec.hello || ''))) == 'browser') push(lines, '    hello: browser');
+	} else if (spec.obfs) {
+		const pref = lc(trim('' + (spec.obfs_prefix || '')));
+		push(lines, `    obfs: ${pref == 'tls' ? 'tls' : 'plain'}`);
+	} else {
+		push(lines, '    obfs: none');
+	}
+	const ka = int(spec.keepalive) || 0;
+	if (ka > 0) push(lines, `    keepalive: ${ka}`);
+	const mtu = int(spec.mtu) || 0;
+	if (mtu > 0) push(lines, `    mtu: ${mtu}`);
+	if (spec.pq === false) push(lines, '    pq: false');
+	return lines;
 };
 
 // Extract host (IP or domain) from an endpoint string like "1.2.3.4:15300", "[2001:db8::1]:15300", "host:15300-15363"
@@ -247,7 +393,9 @@ export function normalize_tsubasa_yaml_fields(fields) {
 	const transport = index(['udp', 'faketcp', 'faketcp-auto'], transportRaw) >= 0 ? transportRaw : 'udp';
 	const lookRaw = lc(trim('' + (fields.look ?? (parsed ? parsed.look : ''))));
 	const look = index(['', 'quic', 'tls'], lookRaw) >= 0 ? lookRaw : '';
-	const lookName = trim('' + (fields['look-name'] || fields.look_name || fields.sni || fields.servername || (parsed ? parsed.look_name : '')));
+	const lookName = trim('' + (fields.sni || fields['look-name'] || fields.look_name || fields.servername || (parsed ? parsed.look_name : '')));
+	const helloRaw = lc(trim('' + (fields.hello ?? (parsed ? parsed.hello : ''))));
+	const hello = helloRaw == 'browser' ? 'browser' : '';
 	const obfsRaw = fields.obfs;
 	let obfs = length(look) == 0;
 	let obfsPrefix = trim('' + (fields['obfs-prefix'] || fields.obfs_prefix || (parsed ? parsed.obfs_prefix : '')));
@@ -255,9 +403,15 @@ export function normalize_tsubasa_yaml_fields(fields) {
 		obfs = false;
 	} else if (obfsRaw != null && obfsRaw !== '') {
 		const ol = lc(trim('' + obfsRaw));
-		if (ol == 'tls' || ol == 'none') {
+		if (ol == 'tls') {
 			obfs = true;
-			obfsPrefix = ol;
+			obfsPrefix = 'tls';
+		} else if (ol == 'plain') {
+			obfs = true;
+			obfsPrefix = '';
+		} else if (ol == 'none' || ol == 'false' || ol == '0' || ol == 'off') {
+			obfs = false;
+			obfsPrefix = '';
 		} else {
 			obfs = parse_bool_val(obfsRaw, true);
 		}
@@ -268,9 +422,13 @@ export function normalize_tsubasa_yaml_fields(fields) {
 	const password = '' + (fields.password ?? fields.psk ?? (parsed ? parsed.password : ''));
 	const tunAddr = trim('' + (fields['tun-addr'] || fields.tun_addr || (parsed ? parsed.tun_addr : '') || '10.9.0.2/24'));
 	const fec = parse_bool_val(fields.fec, parsed ? parsed.fec : true);
+	const pq = parse_bool_val(fields.pq, parsed ? parsed.pq !== false : true);
+	const mtu = max(0, min(9000, int(fields.mtu) || (parsed ? (parsed.mtu || 0) : 0)));
+	const keepalive = max(0, min(3600, int(fields.keepalive) || (parsed ? (parsed.keepalive || 0) : 0)));
 	const paths = max(1, min(8, int(fields.paths) || (parsed ? parsed.paths : 4)));
-	const streamsUdp = parse_bool_val(fields['streams-udp'] ?? fields.streams_udp ?? fields.udp, parsed ? !!parsed.streams_udp : false);
+	const streamsUdp = parse_bool_val(fields['streams-udp'] ?? fields.streams_udp ?? fields.udp, parsed ? !!parsed.streams_udp : true);
 	const extraIps = trim('' + (fields['extra-ips'] || fields.extra_ips || ''));
+	const via = trim('' + (fields.via || (parsed ? (parsed.via || '') : '')));
 
 	return {
 		name: trim('' + (fields.name || (parsed ? parsed.name : '') || extract_endpoint_host(eps[0]))),
@@ -280,10 +438,15 @@ export function normalize_tsubasa_yaml_fields(fields) {
 		transport: transport,
 		look: look,
 		look_name: lookName,
+		hello: hello,
 		obfs: obfs,
 		obfs_prefix: obfsPrefix,
 		fec: fec,
+		pq: pq,
+		mtu: mtu,
+		keepalive: keepalive,
 		paths: paths,
+		via: via,
 		streams_tcp: true,
 		streams_udp: streamsUdp,
 		extra_ips: extraIps
@@ -355,16 +518,21 @@ export function load_tsubasa_tunnels(uci) {
 		const parsed = length(linkStr) > 0 ? parse_tsubasa_link(linkStr) : null;
 		const serverRaw = trim('' + (s.server || '')) || (parsed ? parsed.server : '');
 		const name = trim('' + (s.name || '')) || (parsed && length(parsed.name) > 0 ? parsed.name : tid);
-		const mode = (s.mode == 'udp_tunnel') ? 'udp_tunnel' : 'yamabiko_socks';
+		const mode = index(['native_core', 'yamabiko_socks', 'udp_tunnel'], s.mode) >= 0 ? s.mode : 'yamabiko_socks';
 		const port = max(1024, min(65535, uci_int(s.listen_port, 10801)));
 		const transport = index(['udp', 'faketcp', 'faketcp-auto'], s.transport) >= 0
 			? s.transport
 			: (parsed && index(['udp', 'faketcp', 'faketcp-auto'], parsed.transport) >= 0 ? parsed.transport : 'udp');
 		const look = trim('' + (s.look ?? (parsed ? parsed.look : '')));
 		const look_name = trim('' + (s.look_name ?? (parsed ? parsed.look_name : '')));
+		const helloRaw = lc(trim('' + (s.hello ?? (parsed ? parsed.hello : ''))));
+		const hello = helloRaw == 'browser' ? 'browser' : '';
 		const obfs = s.obfs != null ? uci_bool(s.obfs, true) : (parsed ? parsed.obfs : (length(look) == 0));
 		const obfs_prefix = trim('' + (s.obfs_prefix ?? (parsed ? parsed.obfs_prefix : '')));
 		const fec = s.fec != null ? uci_bool(s.fec, true) : (parsed ? parsed.fec : true);
+		const pq = s.pq != null ? uci_bool(s.pq, true) : (parsed ? parsed.pq !== false : true);
+		const mtu = max(0, min(9000, uci_int(s.mtu, parsed ? (parsed.mtu || 0) : 0)));
+		const keepalive = max(0, min(3600, uci_int(s.keepalive, parsed ? (parsed.keepalive || 0) : 0)));
 		const paths = max(1, min(8, uci_int(s.paths, parsed ? parsed.paths : 4)));
 		const tun_addr = trim('' + (s.tun_addr || '')) || (parsed && length(parsed.tun_addr) > 0 ? parsed.tun_addr : '10.9.0.2/24');
 		const password = trim('' + (s.password || '')) || (parsed ? parsed.password : '');
@@ -382,9 +550,13 @@ export function load_tsubasa_tunnels(uci) {
 			transport: transport,
 			look: look,
 			look_name: look_name,
+			hello: hello,
 			obfs: obfs,
 			obfs_prefix: obfs_prefix,
 			fec: fec,
+			pq: pq,
+			mtu: mtu,
+			keepalive: keepalive,
 			paths: paths,
 			streams_tcp: uci_bool(s.streams_tcp, true),
 			streams_udp: uci_bool(s.streams_udp, false),
@@ -531,20 +703,22 @@ export function render_sub_tunnel_file(tid, dst) {
 // Return a deterministic signature of all Tsubasa settings + enabled tunnels
 // so concord.init reload_service triggers a full restart whenever sidecars change.
 export function get_tsubasa_signature(uci) {
+	const eng = resolve_tsubasa_engine(uci);
 	const storage = uci.get('concord', 'tsubasa', 'bin_storage') || 'tmpfs';
 	const ypath = uci.get('concord', 'tsubasa', 'yamabiko_path') || '';
 	const cpath = uci.get('concord', 'tsubasa', 'client_path') || '';
 	const maxSub = '' + uci_int(uci.get('concord', 'tsubasa', 'max_sub_tunnels'), 4);
 	const tunnels = load_tsubasa_tunnels(uci);
-	const parts = [ `${storage}:${ypath}:${cpath}:${maxSub}` ];
+	const parts = [ `${eng.engine}:${eng.core_native ? '1' : '0'}:${storage}:${ypath}:${cpath}:${maxSub}` ];
 	for (let i = 0; i < length(tunnels); i++) {
 		const t = tunnels[i];
 		if (!t.enabled) continue;
 		const pwHash = length(t.password) > 0 ? substr(sha256(t.password) || '', 0, 12) : '';
 		push(parts, join(',', [
 			t.id, t.mode, t.server, '' + t.listen_port, t.tun_addr,
-			t.transport, t.look, t.look_name, t.obfs ? '1' : '0', t.obfs_prefix,
-			t.fec ? '1' : '0', '' + t.paths, t.streams_tcp ? '1' : '0', t.streams_udp ? '1' : '0',
+			t.transport, t.look, t.look_name, t.hello, t.obfs ? '1' : '0', t.obfs_prefix,
+			t.fec ? '1' : '0', t.pq ? '1' : '0', '' + t.mtu, '' + t.keepalive,
+			'' + t.paths, t.streams_tcp ? '1' : '0', t.streams_udp ? '1' : '0',
 			t.extra_ips, pwHash
 		]));
 	}

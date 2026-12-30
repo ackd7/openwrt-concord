@@ -135,7 +135,7 @@ const callTsubasaStatus = rpc.declare({
 const callSaveTsubasaSettings = rpc.declare({
 	object: 'luci.concord',
 	method: 'save_tsubasa_settings',
-	params: ['bin_storage', 'auto_download', 'max_sub_tunnels']
+	params: ['bin_storage', 'auto_download', 'max_sub_tunnels', 'engine']
 });
 
 const callTsubasaDownload = rpc.declare({
@@ -159,7 +159,7 @@ const callTsubasaParseLink = rpc.declare({
 const callSaveTsubasa = rpc.declare({
 	object: 'luci.concord',
 	method: 'save_tsubasa',
-	params: ['id', 'enabled', 'name', 'mode', 'link', 'server', 'password', 'listen_port', 'tun_addr', 'transport', 'look', 'look_name', 'obfs', 'obfs_prefix', 'fec', 'paths', 'streams_tcp', 'streams_udp', 'extra_ips']
+	params: ['id', 'enabled', 'name', 'mode', 'link', 'server', 'password', 'listen_port', 'tun_addr', 'transport', 'look', 'look_name', 'hello', 'obfs', 'obfs_prefix', 'fec', 'pq', 'mtu', 'keepalive', 'paths', 'streams_tcp', 'streams_udp', 'extra_ips']
 });
 
 const callDeleteTsubasa = rpc.declare({
@@ -250,10 +250,11 @@ return baseclass.extend({
 	clearLogs: () => callClearLogs(),
 	debugReport: () => callDebugReport(),
 	tsubasaStatus: () => callTsubasaStatus(),
-	saveTsubasaSettings: (bin_storage, auto_download, max_sub_tunnels) => callSaveTsubasaSettings(
+	saveTsubasaSettings: (bin_storage, auto_download, max_sub_tunnels, engine) => callSaveTsubasaSettings(
 		bin_storage || 'tmpfs',
 		auto_download !== false,
-		max_sub_tunnels != null ? Number(max_sub_tunnels) : 4
+		max_sub_tunnels != null ? Number(max_sub_tunnels) : 4,
+		engine || 'auto'
 	),
 	tsubasaDownload: (kind, url) => callTsubasaDownload(kind || 'yamabiko', url || ''),
 	tsubasaInstallUploaded: (kind, filename) => callTsubasaInstallUploaded(kind || 'yamabiko', filename || ''),
@@ -262,7 +263,7 @@ return baseclass.extend({
 		t.id || '',
 		t.enabled !== false,
 		t.name || '',
-		t.mode || 'yamabiko_socks',
+		t.mode || 'native_core',
 		t.link || '',
 		t.server || '',
 		t.password || '',
@@ -271,9 +272,13 @@ return baseclass.extend({
 		t.transport || 'udp',
 		t.look || '',
 		t.look_name || '',
+		t.hello || '',
 		t.obfs !== false,
 		t.obfs_prefix || '',
 		t.fec !== false,
+		t.pq !== false,
+		Number(t.mtu) || 0,
+		Number(t.keepalive) || 0,
 		Number(t.paths) || 4,
 		t.streams_tcp !== false,
 		!!t.streams_udp,

@@ -85,11 +85,10 @@ make package/feeds/concord/luci-app-concord/compile V=s -j$(nproc)
 4. **Caramel Mochi + Hallmark 规范 LuCI 控制台**
    - 6 大工作区：**总览 · 代理节点（含实时连接监控与一键断连） · 分流规则（含多订阅节点池与自定义策略组） · 配置订阅（按订阅独立开关定时更新 + Tsubasa 旁挂隧道管理） · 透明路由 · 日志诊断**。
    - 温暖焦糖奶油画布（支持浅/深色切换）、零原生 `<select>`（液态毛玻璃 Picker Sheet）、零闪烁原地 diff 轮询、通过本机 `ubus` 桥接 Concord Clash REST API，并支持按需开启局域网外部面板访问（Zashboard / MetaCubeXD）与一键复制连接凭据。
-5. **Tsubasa / Yamabiko 抗丢包隧道旁挂集成（零魔改核心）**
-   - 直接在线拉取或本地上传官方预编译 `yamabiko`（纯 `mode = "proxy"` SOCKS5 流模式，不建 TUN、不抢路由与 DNS）或 `tsubasa-client`（原生 UDP 隧道）二进制，支持 `tmpfs` 内存运行。
-   - 通过 `procd` 以 `nogroup`（GID `65534`）独立运行，并在 `nftables`（`meta skgid 65534 return` + 服务端 IP 自动集合）与 `mixin.uc`（服务端域名/IP 自动直连与 `fake-ip-filter`）实现双层零回环防死循环。
-   - 支持**自动识别并转译订阅中的 Tsubasa 节点**：同时兼容 Clash/Mihomo YAML 中的 `type: tsubasa` / `type: yamabiko` 节点与纯文本/Base64 `tsubasa://` 链接订阅，自动改写为本地 `socks5` 节点并按策略组引用优先级与并发上限（`max_sub_tunnels`，默认 `4`）错峰按需拉起旁挂进程。
-   - 同时支持在 LuCI 一键粘贴解析 `tsubasa://` 分享链接手动新建隧道、环境变量安全注入密码（`TSUBASA_PASSWORD` 不落盘），启用的手动隧道以 `[Tsubasa] <名称>` 自动加入节点池。
+5. **Tsubasa v2 原生核心支持（对接 `ackd7/concord`）与 Yamabiko 旁挂兼容**
+   - 默认核心下载源与 Router-Lite 构建流指向 **`ackd7/concord`**（可随时切回 `concord-net/concord`），启动时通过 `concord -t` 自动探测核心是否原生支持 `type: tsubasa` 并缓存结果。
+   - **原生优先（`engine=auto`，默认）**：当核心支持 Tsubasa v2 时，订阅中的 `type: tsubasa` 节点、`tsubasa://` 链接及手动隧道均直接以原生 Rust `type: tsubasa` 零内存直连运行（支持 `obfs: plain/tls`、`look: quic`、`sni`、`hello: browser`、`pq: ML-KEM-768`、`mtu`、`keepalive`），不再启动额外旁挂进程。
+   - **智能回退旁挂**：若节点使用了 `faketcp` / `look: tls` / 端口段，或设备运行旧版无 Tsubasa 核心，则自动无缝回退至 `yamabiko`（`group nogroup` GID `65534` + `nftables` 防回环 + 并发上限 `max_sub_tunnels` 错峰拉起）。
 
 ---
 

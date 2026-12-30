@@ -365,6 +365,12 @@ start_tsubasa_tunnels() {
 		[ "$en" = 1 ] || return 0
 		config_get mode "$tid" "mode" "yamabiko_socks"
 
+		# Skip sidecar process when this tunnel runs natively inside ackd7/concord core
+		if ucode -e 'import { cursor } from "uci"; import { load_tsubasa_tunnels, resolve_tsubasa_engine, is_manual_tunnel_native } from "/etc/concord/ucode/tsubasa_render.uc"; const u = cursor(); u.load("concord"); const eng = resolve_tsubasa_engine(u); const ts = load_tsubasa_tunnels(u); for (let i = 0; i < length(ts); i++) { if (ts[i].id == ARGV[0]) exit(is_manual_tunnel_native(ts[i], eng) ? 0 : 1); } exit(1);' "$tid" 2>/dev/null; then
+			concord_log "Tsubasa" "Tunnel '${tid}' runs natively inside Concord core (0 MB sidecar)."
+			return 0
+		fi
+
 		local kind tbin
 		if [ "$mode" = "udp_tunnel" ]; then
 			kind="client"

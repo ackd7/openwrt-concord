@@ -107,12 +107,26 @@ const PICKER_OPTIONS = {
 		{ value: 'consistent-hashing', label: '一致性哈希 (consistent-hashing)', desc: '同一目标站固定落到同一节点，减少风控与跳 IP' },
 		{ value: 'round-robin', label: '轮询 (round-robin)', desc: '按顺序轮流分配连接' }
 	],
+	core_repo: [
+		{ value: 'ackd7/concord', label: 'ackd7/concord（原生支持 Tsubasa v2，默认推荐）', desc: '自维护 Concord Rust 分支，内核原生实现 Tsubasa v2、ML-KEM-768、QUIC 伪装与 tsubasa:// 链接' },
+		{ value: 'concord-net/concord', label: 'concord-net/concord（上游官方原版）', desc: '上游官方仓库，Tsubasa 节点会自动回退为 Yamabiko 旁挂运行' }
+	],
+	tsubasa_engine: [
+		{ value: 'auto', label: '自动优先原生核心（推荐）', desc: '检测到核心支持 Tsubasa 时零内存直连运行；遇 FakeTCP / look=tls 或旧核心自动回退 Yamabiko 旁挂' },
+		{ value: 'native', label: '强制核心原生直连 (type: tsubasa)', desc: '全部标准 UDP / QUIC 节点由 Concord 内核直接拨号，不启动任何旁挂进程' },
+		{ value: 'sidecar', label: '强制 Yamabiko 旁挂模式', desc: '保留独立 Yamabiko 进程（适合需要多出口并发或 FakeTCP 传输的场景）' }
+	],
+	tsubasa_hello: [
+		{ value: '', label: '默认握手', desc: '标准 QUIC 伪装握手参数' },
+		{ value: 'browser', label: 'browser（浏览器独立 X25519 密钥共享）', desc: '适用于 Tsubasa 服务端 >= 312.25，拟真浏览器 QUIC ClientHello' }
+	],
 	tsubasa_storage: [
 		{ value: 'tmpfs', label: '内存模式 (/tmp/concord，推荐)', desc: '不占用路由器闪存，约占 17MB 内存，重启后自动拉取或手动上传' },
 		{ value: 'persistent', label: '闪存持久化 (/usr/bin)', desc: '永久保存至路由器闪存，需确保 /overlay 可用空间大于 35MB' }
 	],
 	tsubasa_mode: [
-		{ value: 'yamabiko_socks', label: 'Yamabiko 代理隧道（自动注入节点池，推荐）', desc: '纯 SOCKS5 本地出站，自动以 [Tsubasa] 名称加入多订阅节点池，零接管路由' },
+		{ value: 'native_core', label: 'Concord 原生出站（零额外内存，推荐）', desc: '由 ackd7/concord Rust 内核直接承载 type: tsubasa，不占用旁挂内存；旧核心会自动回退 Yamabiko' },
+		{ value: 'yamabiko_socks', label: 'Yamabiko 旁挂代理（自动适配）', desc: '支持多出口与 FakeTCP；在自动引擎下若核心支持原生且参数兼容也会优先直连' },
 		{ value: 'udp_tunnel', label: '原生 UDP 隧道 (tsubasa-client)', desc: '本地 UDP 端口转发，适合配合 WireGuard / Hysteria2 / TUIC 链路加速' }
 	],
 	tsubasa_transport: [
@@ -573,7 +587,7 @@ return view.extend({
 		refs.customCoreUrl = el('input', {
 			type: 'url',
 			className: 'cd-input',
-			placeholder: '留空自动拉取 concord-net/concord 最新 Release，或填自定义下载链接'
+			placeholder: '留空自动拉取所选仓库最新 Release（默认 ackd7/concord），或填自定义下载链接'
 		});
 		refs.coreUploadMeta = el('span', { className: 'cd-upload-meta', textContent: '' });
 		refs.coreProgressFill = el('div', { className: 'cd-progress-fill' });
@@ -619,6 +633,7 @@ return view.extend({
 						refs.coreUploadMeta.textContent = '本地核心安装成功：' + (res.output || '完成');
 						showToast('本地核心就绪：' + (res.output || '完成') + (state.status.running ? '（重启服务后生效）' : ''));
 						await refreshStatus(true);
+						if (typeof refreshTsubasa === 'function') await refreshTsubasa();
 					} else {
 						const errTxt = (res && res.output) || '安装失败，请检查文件格式与 CPU 架构';
 						refs.coreUploadMeta.textContent = '安装失败：' + errTxt;
@@ -654,6 +669,7 @@ return view.extend({
 					const res = await api.downloadCore(refs.customCoreUrl.value.trim());
 					showToast(res && res.ok ? '核心就绪：' + (res.output || '完成') : '下载失败：' + (res && res.output ? res.output.slice(0, 90) : '请检查网络或镜像'));
 					await refreshStatus(true);
+					if (typeof refreshTsubasa === 'function') await refreshTsubasa();
 				} catch (err) {
 					showToast('下载出错：' + (err.message || err));
 				} finally {
@@ -668,8 +684,9 @@ return view.extend({
 			el('div', { className: 'cd-card-head' }, [
 				el('div', null, [
 					el('h2', { className: 'cd-card-title', textContent: '核心二进制管理' }),
-					el('p', { className: 'cd-card-desc', textContent: '支持在线拉取或本地上传 Concord 二进制 / .tar.gz / .gz 包（自动校验架构并原子替换）。33MB 小闪存推荐 tmpfs 内存模式。' })
-				])
+					el('p', { className: 'cd-card-desc', textContent: '默认对接 ackd7/concord（原生内置 Tsubasa v2 出站），支持在线拉取或本地上传二进制 / .tar.gz / .gz 包并自动探测协议能力。' })
+				]),
+				refs.coreCapBadge = el('span', { className: 'cd-badge', textContent: '检测中' })
 			]),
 			el('div', { className: 'cd-form-inline' }, [
 				refs.customCoreUrl,
@@ -2628,6 +2645,8 @@ return view.extend({
 		// ==================== TSUBASA / YAMABIKO SIDECAR MANAGER ====================
 		refs.tsubasaYamabikoMeta = el('span', { className: 'cd-row-hint' });
 		refs.tsubasaClientMeta = el('span', { className: 'cd-row-hint' });
+		refs.tsubasaEngineBadge = el('span', { className: 'cd-badge', textContent: '检测核心能力' });
+		refs.tsubasaEngineSpan = el('span', { textContent: optionLabel('tsubasa_engine', (state.tsubasa && state.tsubasa.engine) || 'auto') });
 		refs.tsubasaStorageSpan = el('span', { textContent: optionLabel('tsubasa_storage', (state.tsubasa && state.tsubasa.bin_storage) || 'tmpfs') });
 		refs.tsubasaMaxSubSpan = el('span', { textContent: optionLabel('tsubasa_max_sub', String(state.tsubasa && state.tsubasa.max_sub_tunnels != null ? state.tsubasa.max_sub_tunnels : 4)) });
 		refs.tsubasaUploadMeta = el('span', { className: 'cd-row-hint' });
@@ -2710,12 +2729,30 @@ return view.extend({
 			}
 		};
 
+		const tsubasaEngineBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => openPicker('Tsubasa 执行引擎', PICKER_OPTIONS.tsubasa_engine, (state.tsubasa && state.tsubasa.engine) || 'auto', async (v, lbl) => {
+				const curSt = (state.tsubasa && state.tsubasa.bin_storage) || 'tmpfs';
+				const curMax = state.tsubasa && state.tsubasa.max_sub_tunnels != null ? state.tsubasa.max_sub_tunnels : 4;
+				const r = await api.saveTsubasaSettings(curSt, state.tsubasa ? state.tsubasa.auto_download !== false : true, curMax, v);
+				if (r && r.ok) {
+					refs.tsubasaEngineSpan.textContent = lbl;
+					if (r.status) state.tsubasa = r.status;
+					renderTsubasaSection();
+					await refreshPoolData();
+					showToast('已切换 Tsubasa 执行引擎（重载服务后生效）');
+				}
+			})
+		}, [refs.tsubasaEngineSpan, el('span', { innerHTML: ICONS.chevron })]);
+
 		const tsubasaStorageBtn = el('button', {
 			type: 'button',
 			className: 'cd-picker-trigger',
 			onClick: () => openPicker('Tsubasa 程序存放位置', PICKER_OPTIONS.tsubasa_storage, (state.tsubasa && state.tsubasa.bin_storage) || 'tmpfs', async (v, lbl) => {
 				const curMax = state.tsubasa && state.tsubasa.max_sub_tunnels != null ? state.tsubasa.max_sub_tunnels : 4;
-				const r = await api.saveTsubasaSettings(v, state.tsubasa ? state.tsubasa.auto_download !== false : true, curMax);
+				const curEng = (state.tsubasa && state.tsubasa.engine) || 'auto';
+				const r = await api.saveTsubasaSettings(v, state.tsubasa ? state.tsubasa.auto_download !== false : true, curMax, curEng);
 				if (r && r.ok) {
 					refs.tsubasaStorageSpan.textContent = lbl;
 					if (r.status) state.tsubasa = r.status;
@@ -2730,7 +2767,8 @@ return view.extend({
 			className: 'cd-picker-trigger',
 			onClick: () => openPicker('订阅自动转译并发上限', PICKER_OPTIONS.tsubasa_max_sub, String(state.tsubasa && state.tsubasa.max_sub_tunnels != null ? state.tsubasa.max_sub_tunnels : 4), async (v, lbl) => {
 				const curSt = (state.tsubasa && state.tsubasa.bin_storage) || 'tmpfs';
-				const r = await api.saveTsubasaSettings(curSt, state.tsubasa ? state.tsubasa.auto_download !== false : true, Number(v));
+				const curEng = (state.tsubasa && state.tsubasa.engine) || 'auto';
+				const r = await api.saveTsubasaSettings(curSt, state.tsubasa ? state.tsubasa.auto_download !== false : true, Number(v), curEng);
 				if (r && r.ok) {
 					refs.tsubasaMaxSubSpan.textContent = lbl;
 					if (r.status) state.tsubasa = r.status;
@@ -2802,16 +2840,20 @@ return view.extend({
 		const tmPassInp = el('input', { type: 'password', className: 'cd-input', placeholder: '服务端预共享密码（PSK）', autocomplete: 'new-password' });
 		const tmTunAddrInp = el('input', { type: 'text', className: 'cd-input', placeholder: '10.9.0.2/24' });
 		const tmLookNameInp = el('input', { type: 'text', className: 'cd-input', placeholder: '可选，如 www.cloudflare.com（QUIC/TLS 伪装 SNI）' });
+		const tmMtuInp = el('input', { type: 'text', className: 'cd-input', placeholder: '0（默认 1452，QUIC 1250）' });
+		const tmKeepaliveInp = el('input', { type: 'text', className: 'cd-input', placeholder: '0（默认 15s，QUIC 27s）' });
 		const tmExtraIpsInp = el('input', { type: 'text', className: 'cd-input', placeholder: '可选，附加直连放行 IP 或域名，空格分隔' });
 
 		const tmModeLbl = el('span');
 		const tmTransportLbl = el('span');
 		const tmLookLbl = el('span');
+		const tmHelloLbl = el('span');
 		const tmPathsLbl = el('span');
 
 		const tmFecSw = el('button', { type: 'button', role: 'switch', className: 'cd-switch', 'aria-label': '启用 FEC 前向纠错', 'aria-checked': 'true' });
+		const tmPqSw = el('button', { type: 'button', role: 'switch', className: 'cd-switch', 'aria-label': '启用 ML-KEM-768 后量子密钥交换', 'aria-checked': 'true' });
 		const tmStreamsTcpSw = el('button', { type: 'button', role: 'switch', className: 'cd-switch', 'aria-label': '启用 TCP 代理流', 'aria-checked': 'true' });
-		const tmStreamsUdpSw = el('button', { type: 'button', role: 'switch', className: 'cd-switch', 'aria-label': '启用 UDP 代理流', 'aria-checked': 'false' });
+		const tmStreamsUdpSw = el('button', { type: 'button', role: 'switch', className: 'cd-switch', 'aria-label': '启用 UDP 代理流', 'aria-checked': 'true' });
 		const tmEnabledSw = el('button', { type: 'button', role: 'switch', className: 'cd-switch', 'aria-label': '启用此隧道', 'aria-checked': 'true' });
 
 		const tmYamabikoOnlyBox = el('div', { className: 'cd-list', style: 'margin-top:8px' }, [
@@ -2847,19 +2889,24 @@ return view.extend({
 			tmPassInp.placeholder = (tmDraft.id && tmDraft.has_password) ? '留空保持原密码不变' : '服务端预共享密码（PSK）';
 			tmTunAddrInp.value = tmDraft.tun_addr || '10.9.0.2/24';
 			tmLookNameInp.value = tmDraft.look_name || '';
+			tmMtuInp.value = tmDraft.mtu ? String(tmDraft.mtu) : '';
+			tmKeepaliveInp.value = tmDraft.keepalive ? String(tmDraft.keepalive) : '';
 			tmExtraIpsInp.value = tmDraft.extra_ips || '';
 			tmModeLbl.textContent = optionLabel('tsubasa_mode', tmDraft.mode);
 			tmTransportLbl.textContent = optionLabel('tsubasa_transport', tmDraft.transport);
 			tmLookLbl.textContent = optionLabel('tsubasa_look', tmDraft.look);
+			tmHelloLbl.textContent = optionLabel('tsubasa_hello', tmDraft.hello || '');
 			tmPathsLbl.textContent = optionLabel('tsubasa_paths', String(tmDraft.paths || 4));
 			tmFecSw.setAttribute('aria-checked', tmDraft.fec ? 'true' : 'false');
+			tmPqSw.setAttribute('aria-checked', tmDraft.pq !== false ? 'true' : 'false');
 			tmStreamsTcpSw.setAttribute('aria-checked', tmDraft.streams_tcp ? 'true' : 'false');
 			tmStreamsUdpSw.setAttribute('aria-checked', tmDraft.streams_udp ? 'true' : 'false');
 			tmEnabledSw.setAttribute('aria-checked', tmDraft.enabled ? 'true' : 'false');
-			tmYamabikoOnlyBox.hidden = tmDraft.mode !== 'yamabiko_socks';
+			tmYamabikoOnlyBox.hidden = tmDraft.mode === 'udp_tunnel';
 		};
 
 		tmFecSw.addEventListener('click', () => { if (!tmDraft) return; tmDraft.fec = !tmDraft.fec; syncTmForm(); });
+		tmPqSw.addEventListener('click', () => { if (!tmDraft) return; tmDraft.pq = tmDraft.pq === false; syncTmForm(); });
 		tmStreamsTcpSw.addEventListener('click', () => { if (!tmDraft) return; tmDraft.streams_tcp = !tmDraft.streams_tcp; syncTmForm(); });
 		tmStreamsUdpSw.addEventListener('click', () => { if (!tmDraft) return; tmDraft.streams_udp = !tmDraft.streams_udp; syncTmForm(); });
 		tmEnabledSw.addEventListener('click', () => { if (!tmDraft) return; tmDraft.enabled = !tmDraft.enabled; syncTmForm(); });
@@ -2869,7 +2916,18 @@ return view.extend({
 		tmPassInp.addEventListener('input', () => { if (tmDraft) tmDraft.password = tmPassInp.value; });
 		tmTunAddrInp.addEventListener('input', () => { if (tmDraft) tmDraft.tun_addr = tmTunAddrInp.value; });
 		tmLookNameInp.addEventListener('input', () => { if (tmDraft) tmDraft.look_name = tmLookNameInp.value; });
+		tmMtuInp.addEventListener('input', () => { if (tmDraft) tmDraft.mtu = tmMtuInp.value; });
+		tmKeepaliveInp.addEventListener('input', () => { if (tmDraft) tmDraft.keepalive = tmKeepaliveInp.value; });
 		tmExtraIpsInp.addEventListener('input', () => { if (tmDraft) tmDraft.extra_ips = tmExtraIpsInp.value; });
+
+		const tmHelloBtn = el('button', {
+			type: 'button',
+			className: 'cd-picker-trigger',
+			onClick: () => tmDraft && openPicker('QUIC Hello 伪装模式 (原生核心)', PICKER_OPTIONS.tsubasa_hello, tmDraft.hello || '', (v) => {
+				tmDraft.hello = v;
+				syncTmForm();
+			})
+		}, [tmHelloLbl, el('span', { innerHTML: ICONS.chevron })]);
 
 		const tmModeBtn = el('button', {
 			type: 'button',
@@ -2923,9 +2981,13 @@ return view.extend({
 				transport: tmDraft.transport || 'udp',
 				look: tmDraft.look || '',
 				look_name: String(tmLookNameInp.value || '').trim(),
+				hello: tmDraft.hello || '',
 				obfs: !tmDraft.look,
 				obfs_prefix: tmDraft.obfs_prefix || '',
 				fec: !!tmDraft.fec,
+				pq: tmDraft.pq !== false,
+				mtu: Number(String(tmMtuInp.value || '').trim()) || 0,
+				keepalive: Number(String(tmKeepaliveInp.value || '').trim()) || 0,
 				paths: Number(tmDraft.paths) || 4,
 				streams_tcp: !!tmDraft.streams_tcp,
 				streams_udp: !!tmDraft.streams_udp,
@@ -2994,10 +3056,15 @@ return view.extend({
 									if (p.transport) tmDraft.transport = p.transport;
 									tmDraft.look = p.look || '';
 									tmDraft.look_name = p.look_name || '';
+									tmDraft.hello = p.hello || '';
 									tmDraft.obfs = p.obfs !== false;
 									tmDraft.obfs_prefix = p.obfs_prefix || '';
 									tmDraft.fec = p.fec !== false;
+									tmDraft.pq = p.pq !== false;
+									tmDraft.mtu = p.mtu || 0;
+									tmDraft.keepalive = p.keepalive || 0;
 									tmDraft.paths = p.paths || 4;
+									tmDraft.streams_udp = p.streams_udp !== false;
 									syncTmForm();
 									showToast('链接解析成功，已自动填充表单');
 								}
@@ -3045,11 +3112,26 @@ return view.extend({
 								tmLookBtn
 							]),
 							el('div', { className: 'cd-field-group' }, [
-								el('label', { className: 'cd-field-label', textContent: '伪装 SNI 域名 (look-name)' }),
+								el('label', { className: 'cd-field-label', textContent: '伪装 SNI 域名 (sni / look-name)' }),
 								tmLookNameInp
+							]),
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: 'QUIC Hello 模式 (原生核心)' }),
+								tmHelloBtn
+							]),
+							el('div', { className: 'cd-field-group' }, [
+								el('label', { className: 'cd-field-label', textContent: 'MTU 负载上限 / Keepalive 秒数（可选）' }),
+								el('div', { className: 'cd-grid-2', style: 'margin-bottom:0' }, [tmMtuInp, tmKeepaliveInp])
 							])
 						]),
 						el('div', { className: 'cd-list', style: 'margin-top:8px' }, [
+							el('div', { className: 'cd-row' }, [
+								el('div', { className: 'cd-row-info' }, [
+									el('span', { className: 'cd-row-label', textContent: '启用后量子密钥交换 (pq: ML-KEM-768)' }),
+									el('span', { className: 'cd-row-hint', textContent: 'ackd7/concord 原生支持，默认开启' })
+								]),
+								tmPqSw
+							]),
 							el('div', { className: 'cd-row' }, [
 								el('div', { className: 'cd-row-info' }, [
 									el('span', { className: 'cd-row-label', textContent: '启用 FEC + HARQ 前向纠错' }),
@@ -3108,7 +3190,7 @@ return view.extend({
 					id: '',
 					enabled: true,
 					name: '',
-					mode: 'yamabiko_socks',
+					mode: (state.tsubasa && state.tsubasa.core_native) ? 'native_core' : 'yamabiko_socks',
 					server: '',
 					password: '',
 					has_password: false,
@@ -3117,12 +3199,16 @@ return view.extend({
 					transport: 'udp',
 					look: '',
 					look_name: '',
+					hello: '',
 					obfs: true,
 					obfs_prefix: '',
 					fec: true,
+					pq: true,
+					mtu: 0,
+					keepalive: 0,
 					paths: 4,
 					streams_tcp: true,
-					streams_udp: false,
+					streams_udp: true,
 					extra_ips: ''
 				};
 			}
@@ -3136,8 +3222,13 @@ return view.extend({
 			const ts = state.tsubasa || {};
 			const yb = ts.yamabiko || {};
 			const cl = ts.client || {};
+			refs.tsubasaEngineSpan.textContent = optionLabel('tsubasa_engine', ts.engine || 'auto');
 			refs.tsubasaStorageSpan.textContent = optionLabel('tsubasa_storage', ts.bin_storage || 'tmpfs');
 			refs.tsubasaMaxSubSpan.textContent = optionLabel('tsubasa_max_sub', String(ts.max_sub_tunnels != null ? ts.max_sub_tunnels : 4));
+			refs.tsubasaEngineBadge.className = 'cd-badge' + (ts.core_native ? ' cd-badge-active' : '');
+			refs.tsubasaEngineBadge.textContent = ts.core_native
+				? (ts.use_native ? '核心原生支持 Tsubasa v2（直连省内存）' : '核心支持原生（当前强制旁挂）')
+				: '旧版核心（自动 Yamabiko 旁挂兼容）';
 			refs.tsubasaYamabikoMeta.textContent = yb.installed
 				? ('已安装 ' + (yb.version || 'yamabiko') + ' (' + fmtKB(yb.size_kb) + ', ' + (yb.path || '') + ')')
 				: ('未安装，点击右侧下载或手动上传 arm64/amd64 二进制 (' + (yb.path || '/tmp/concord/yamabiko') + ')');
@@ -3175,16 +3266,19 @@ return view.extend({
 					}
 				});
 
-				const statusBadge = t.running
-					? el('span', { className: 'cd-badge cd-badge-active', textContent: '运行中 PID ' + t.pid + ' (' + fmtKB(t.rss_kb) + ')' })
-					: el('span', { className: 'cd-badge', textContent: t.enabled ? '待启动/未运行' : '已停用' });
+				const isNativeRun = t.runtime_mode === 'native';
+				const statusBadge = isNativeRun
+					? el('span', { className: 'cd-badge' + (t.enabled ? ' cd-badge-active' : ''), textContent: t.enabled ? '核心原生直连 (0 MB 旁挂)' : '已停用' })
+					: (t.running
+						? el('span', { className: 'cd-badge cd-badge-active', textContent: '旁挂运行 PID ' + t.pid + ' (' + fmtKB(t.rss_kb) + ')' })
+						: el('span', { className: 'cd-badge', textContent: t.enabled ? '待启动/未运行' : '已停用' }));
 
 				const modeBadge = el('span', {
-					className: 'cd-badge',
-					textContent: t.mode === 'udp_tunnel' ? 'UDP 隧道' : 'Yamabiko 节点池'
+					className: 'cd-badge' + (isNativeRun ? ' cd-badge-active' : ''),
+					textContent: t.mode === 'udp_tunnel' ? 'UDP 隧道' : (isNativeRun ? '原生 Rust 出站' : 'Yamabiko 旁挂')
 				});
 
-				const protoTag = (t.transport || 'udp').toUpperCase() + (t.look ? ('/' + t.look.toUpperCase()) : '/OBFS') + (t.fec ? ' FEC' : '') + ' x' + (t.paths || 4);
+				const protoTag = (t.transport || 'udp').toUpperCase() + (t.look ? ('/' + t.look.toUpperCase() + (t.hello === 'browser' ? '/BROWSER' : '')) : '/OBFS') + (t.pq === false ? ' NO-PQ' : ' PQ') + (isNativeRun ? '' : (' x' + (t.paths || 4)));
 
 				refs.tsubasaTbody.appendChild(el('tr', null, [
 					el('td', null, [
@@ -3194,7 +3288,7 @@ return view.extend({
 					el('td', null, [modeBadge]),
 					el('td', null, [
 						el('div', { className: 'cd-num', textContent: t.server }),
-						el('div', { className: 'cd-row-hint cd-num', textContent: '127.0.0.1:' + t.listen_port })
+						el('div', { className: 'cd-row-hint cd-num', textContent: isNativeRun ? 'Concord 内核直连' : ('127.0.0.1:' + t.listen_port) })
 					]),
 					el('td', null, [statusBadge]),
 					el('td', null, [sw]),
@@ -3297,10 +3391,11 @@ return view.extend({
 		const tsubasaCard = el('section', { className: 'cd-card' }, [
 			el('div', { className: 'cd-card-head' }, [
 				el('div', null, [
-					el('h2', { className: 'cd-card-title', textContent: 'Tsubasa 抗丢包隧道（Yamabiko 旁挂）' }),
-					el('p', { className: 'cd-card-desc', textContent: '零魔改内核集成 Tsubasa (FEC + 多路径抗丢包)。支持自动识别订阅中的 type: tsubasa 节点与 tsubasa:// 链接并按需拉起旁挂；独立 nogroup 进程自动绕过 nftables 防回环。' })
+					el('h2', { className: 'cd-card-title', textContent: 'Tsubasa 抗丢包协议管理（原生核心 / 旁挂兼容）' }),
+					el('p', { className: 'cd-card-desc', textContent: '配合 ackd7/concord 内核时自动以原生 Rust type: tsubasa 零内存直连运行；遇到 FakeTCP / look=tls 或旧版内核时自动回退 Yamabiko 旁挂（nogroup 防回环）。' })
 				]),
 				el('div', { className: 'cd-chip-row' }, [
+					refs.tsubasaEngineBadge,
 					el('button', {
 						type: 'button',
 						className: 'cd-btn cd-btn-sand cd-btn-sm',
@@ -3316,6 +3411,13 @@ return view.extend({
 				])
 			]),
 			el('div', { className: 'cd-list', style: 'margin-bottom:12px' }, [
+				el('div', { className: 'cd-row' }, [
+					el('div', { className: 'cd-row-info' }, [
+						el('span', { className: 'cd-row-label', textContent: 'Tsubasa 执行引擎' }),
+						el('span', { className: 'cd-row-hint', textContent: '自动模式会检测当前 Concord 核心是否内置 Tsubasa，支持时免旁挂直连' })
+					]),
+					tsubasaEngineBtn
+				]),
 				el('div', { className: 'cd-row' }, [
 					el('div', { className: 'cd-row-info' }, [
 						el('span', { className: 'cd-row-label', textContent: '程序存放模式' }),
@@ -3619,6 +3721,7 @@ return view.extend({
 			core_only: uci.get('concord', 'config', 'core_only') || '0',
 			core_storage: uci.get('concord', 'config', 'core_storage') || 'tmpfs',
 			core_path: uci.get('concord', 'config', 'core_path') || '/tmp/concord/concord',
+			core_repo: uci.get('concord', 'config', 'core_repo') || 'ackd7/concord',
 			core_mirror: uci.get('concord', 'config', 'core_mirror') || '',
 			core_auto_download: uci.get('concord', 'config', 'core_auto_download') === '1',
 			fast_reload: uci.get('concord', 'config', 'fast_reload') !== '0',
@@ -3739,6 +3842,7 @@ return view.extend({
 			uci.set('concord', 'config', 'core_only', draft.core_only);
 			uci.set('concord', 'config', 'core_storage', draft.core_storage);
 			uci.set('concord', 'config', 'core_path', draft.core_path.trim() || '/tmp/concord/concord');
+			uci.set('concord', 'config', 'core_repo', draft.core_repo || 'ackd7/concord');
 			uci.set('concord', 'config', 'core_mirror', draft.core_mirror.trim());
 			uci.set('concord', 'config', 'core_auto_download', draft.core_auto_download ? '1' : '0');
 			uci.set('concord', 'config', 'fast_reload', draft.fast_reload ? '1' : '0');
@@ -3822,6 +3926,7 @@ return view.extend({
 						el('h2', { className: 'cd-card-title', textContent: '核心存储与 Mihomo 特性调优' })
 					]),
 					el('div', { className: 'cd-list' }, [
+						makePickerRow('核心下载仓库', '默认 ackd7/concord（原生支持 Tsubasa v2），可随时切回上游官方源', 'core_repo', 'core_repo'),
 						makePickerRow('核心存储位置', '33MB 小闪存强烈建议 tmpfs 内存运行', 'core_storage', 'core_storage', (v) => {
 							draft.core_path = v === 'persistent' ? '/usr/bin/concord' : '/tmp/concord/concord';
 							corePathRow.input.value = draft.core_path;
@@ -3988,7 +4093,13 @@ return view.extend({
 
 			const core = st.core || {};
 			refs.statCoreVer.textContent = core.installed ? (core.version || '已安装') : '未下载';
-			refs.statCorePath.textContent = core.path || '/tmp/concord/concord';
+			refs.statCorePath.textContent = (core.path || '/tmp/concord/concord') + (core.native_tsubasa ? ' (原生 Tsubasa)' : '');
+			if (refs.coreCapBadge) {
+				refs.coreCapBadge.className = 'cd-badge' + (core.native_tsubasa ? ' cd-badge-active' : '');
+				refs.coreCapBadge.textContent = core.installed
+					? (core.native_tsubasa ? ('原生支持 Tsubasa v2 (' + (core.repo || 'ackd7/concord') + ')') : ('标准内核 (' + (core.repo || 'ackd7/concord') + ')'))
+					: ('下载源 ' + (core.repo || 'ackd7/concord'));
+			}
 
 			refs.statOverlay.textContent = fmtKB(core.overlay_free_kb);
 			refs.statTmpfs.textContent = 'tmpfs 可用 ' + fmtKB(core.tmp_free_kb);

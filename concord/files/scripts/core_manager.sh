@@ -5,7 +5,19 @@ set -e
 
 . /etc/concord/scripts/include.sh
 
-GITHUB_REPO="concord-net/concord"
+DEFAULT_GITHUB_REPO="ackd7/concord"
+
+resolve_github_repo() {
+	local r
+	r="$(uci -q get concord.config.core_repo || echo "$DEFAULT_GITHUB_REPO")"
+	if printf '%s\n' "$r" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+		echo "$r"
+	else
+		echo "$DEFAULT_GITHUB_REPO"
+	fi
+}
+
+GITHUB_REPO="$(resolve_github_repo)"
 
 detect_target() {
 	local arch
@@ -150,8 +162,8 @@ cmd_download() {
 		' "$target" 2>/dev/null || true)"
 
 		if [ -z "$dl_url" ]; then
-			concord_log "Core" "No release asset found for ${target}."
-			echo "No release asset found for ${target}" >&2
+			concord_log "Core" "No release asset found for ${target} in ${GITHUB_REPO} (${tag:-latest})."
+			echo "No release asset found for ${target} in ${GITHUB_REPO} (${tag:-latest}); wait for release CI build or upload local binary" >&2
 			exit 1
 		fi
 		if [ -z "$sha_url" ]; then
@@ -298,6 +310,7 @@ install_from_file() {
 	done
 
 	rm -rf /tmp/concord/dl/*
+	rm -f /var/run/concord/core_caps.json 2>/dev/null || true
 	concord_log "Core" "Installed ${ver} to ${path} (${label})."
 	echo "$ver"
 }

@@ -7,7 +7,7 @@ import { access, lsdir, readfile, writefile, unlink, popen, stat, statvfs } from
 import { cursor } from 'uci';
 import { shellquote, get_process_rss_kb, read_tail, uci_bool, uci_int, uci_array } from '/etc/concord/ucode/include.uc';
 import { collect_pool_nodes, load_custom_groups, resolve_all_groups } from '/etc/concord/ucode/pool.uc';
-import { load_tsubasa_tunnels, parse_tsubasa_link, read_sub_tunnels_manifest } from '/etc/concord/ucode/tsubasa_render.uc';
+import { load_tsubasa_tunnels, parse_tsubasa_link, read_sub_tunnels_manifest, detect_core_native_tsubasa, resolve_tsubasa_engine, is_manual_tunnel_native } from '/etc/concord/ucode/tsubasa_render.uc';
 
 const PROFILES_DIR = '/etc/concord/profiles';
 const SUBS_DIR = '/etc/concord/subscriptions';
@@ -116,25 +116,32 @@ function get_tsubasa_proc_info(tid) {
 function build_tsubasa_status(uci) {
 	const c = uci || cursor();
 	if (!uci) c.load('concord');
+	const eng = resolve_tsubasa_engine(c);
 	const tunnels = load_tsubasa_tunnels(c);
 	const outTunnels = [];
 	for (let i = 0; i < length(tunnels); i++) {
 		const t = tunnels[i];
-		const proc = get_tsubasa_proc_info(t.id);
+		const isNative = is_manual_tunnel_native(t, eng);
+		const proc = isNative ? { running: false, pid: 0, rss_kb: 0 } : get_tsubasa_proc_info(t.id);
 		push(outTunnels, {
 			id: t.id,
 			enabled: t.enabled,
 			name: t.name,
 			mode: t.mode,
+			runtime_mode: t.mode == 'udp_tunnel' ? 'udp_tunnel' : (isNative ? 'native' : 'sidecar'),
 			server: t.server,
 			listen_port: t.listen_port,
 			tun_addr: t.tun_addr,
 			transport: t.transport,
 			look: t.look,
 			look_name: t.look_name,
+			hello: t.hello,
 			obfs: t.obfs,
 			obfs_prefix: t.obfs_prefix,
 			fec: t.fec,
+			pq: t.pq,
+			mtu: t.mtu,
+			keepalive: t.keepalive,
 			paths: t.paths,
 			streams_tcp: t.streams_tcp,
 			streams_udp: t.streams_udp,
@@ -172,6 +179,9 @@ function build_tsubasa_status(uci) {
 		});
 	}
 	return {
+		engine: eng.engine,
+		core_native: eng.core_native,
+		use_native: eng.use_native,
 		bin_storage: c.get('concord', 'tsubasa', 'bin_storage') || 'tmpfs',
 		auto_download: uci_bool(c.get('concord', 'tsubasa', 'auto_download'), true),
 		max_sub_tunnels: max(0, min(16, uci_int(c.get('concord', 'tsubasa', 'max_sub_tunnels'), 4))),
@@ -235,8 +245,10 @@ function get_core_status(uci) {
 	return {
 		installed: installed,
 		path: bin,
+		repo: c.get('concord', 'config', 'core_repo') || 'ackd7/concord',
 		target: detect_target_cached(),
 		version: ver,
+		native_tsubasa: installed == 1 ? detect_core_native_tsubasa(c) : false,
 		size_kb: size_kb,
 		overlay_free_kb: overlay_kb,
 		tmp_free_kb: tmp_kb
@@ -947,13 +959,16 @@ const methods = {
 	},
 
 	save_tsubasa_settings: {
-		args: { bin_storage: 'tmpfs', auto_download: true, max_sub_tunnels: 4 },
+		args: { bin_storage: 'tmpfs', auto_download: true, max_sub_tunnels: 4, engine: 'auto' },
 		call: function(req) {
 			const storage = req.args?.bin_storage == 'persistent' ? 'persistent' : 'tmpfs';
 			const maxSub = max(0, min(16, int(req.args?.max_sub_tunnels ?? 4)));
+			const rawEng = lc(trim('' + (req.args?.engine ?? 'auto')));
+			const eng = index(['auto', 'native', 'sidecar'], rawEng) >= 0 ? rawEng : 'auto';
 			const uci = cursor();
 			uci.load('concord');
 			uci.set('concord', 'tsubasa', 'tsubasa_settings');
+			uci.set('concord', 'tsubasa', 'engine', eng);
 			uci.set('concord', 'tsubasa', 'bin_storage', storage);
 			uci.set('concord', 'tsubasa', 'yamabiko_path', storage == 'persistent' ? '/usr/bin/yamabiko' : '/tmp/concord/yamabiko');
 			uci.set('concord', 'tsubasa', 'client_path', storage == 'persistent' ? '/usr/bin/tsubasa-client' : '/tmp/concord/tsubasa-client');
@@ -1023,7 +1038,7 @@ const methods = {
 			id: '',
 			enabled: true,
 			name: '',
-			mode: 'yamabiko_socks',
+			mode: 'native_core',
 			link: '',
 			server: '',
 			password: '',
@@ -1032,12 +1047,16 @@ const methods = {
 			transport: 'udp',
 			look: '',
 			look_name: '',
+			hello: '',
 			obfs: true,
 			obfs_prefix: '',
 			fec: true,
+			pq: true,
+			mtu: 0,
+			keepalive: 0,
 			paths: 4,
 			streams_tcp: true,
-			streams_udp: false,
+			streams_udp: true,
 			extra_ips: ''
 		},
 		call: function(req) {
@@ -1065,7 +1084,7 @@ const methods = {
 			if (!serverValid) {
 				return { ok: false, error: '远端服务器地址格式无效（例如 1.2.3.4:15300 或 host:15300-15363）' };
 			}
-			const mode = a.mode == 'udp_tunnel' ? 'udp_tunnel' : 'yamabiko_socks';
+			const mode = index(['native_core', 'yamabiko_socks', 'udp_tunnel'], a.mode) >= 0 ? a.mode : 'yamabiko_socks';
 			const port = int(a.listen_port) || 10801;
 			if (port < 1024 || port > 65535) {
 				return { ok: false, error: '本地监听端口需在 1024 - 65535 之间' };
@@ -1078,6 +1097,10 @@ const methods = {
 			if (length(lookName) > 0 && !match(lookName, /^[A-Za-z0-9._-]+$/)) {
 				return { ok: false, error: '伪装 SNI 域名格式无效' };
 			}
+			const hello = lc(trim('' + (a.hello ?? ''))) == 'browser' ? 'browser' : '';
+			const pq = a.pq !== false;
+			const mtu = max(0, min(9000, int(a.mtu) || 0));
+			const keepalive = max(0, min(3600, int(a.keepalive) || 0));
 			const tunAddr = trim('' + (a.tun_addr ?? '')) || '10.9.0.2/24';
 			if (!match(tunAddr, /^[0-9.\/]+$/)) {
 				return { ok: false, error: '隧道内部地址格式无效（例如 10.9.0.2/24）' };
@@ -1139,9 +1162,13 @@ const methods = {
 			uci.set('concord', tid, 'transport', transport);
 			uci.set('concord', tid, 'look', look);
 			uci.set('concord', tid, 'look_name', lookName);
+			uci.set('concord', tid, 'hello', hello);
 			uci.set('concord', tid, 'obfs', a.obfs !== false ? '1' : '0');
 			uci.set('concord', tid, 'obfs_prefix', obfsPrefix);
 			uci.set('concord', tid, 'fec', a.fec !== false ? '1' : '0');
+			uci.set('concord', tid, 'pq', pq ? '1' : '0');
+			uci.set('concord', tid, 'mtu', '' + mtu);
+			uci.set('concord', tid, 'keepalive', '' + keepalive);
 			uci.set('concord', tid, 'paths', '' + paths);
 			uci.set('concord', tid, 'streams_tcp', a.streams_tcp !== false ? '1' : '0');
 			uci.set('concord', tid, 'streams_udp', a.streams_udp ? '1' : '0');
