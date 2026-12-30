@@ -168,7 +168,7 @@ function fmtUptime(s) {
 
 function injectStyles() {
 	const base = (typeof L !== 'undefined' && L.resource) ? L.resource('concord') : '/luci-static/resources/concord';
-	const ver = '?v=20261226c';
+	const ver = '?v=20261230a';
 	if (!document.getElementById('concord-tokens-css')) {
 		const l1 = document.createElement('link');
 		l1.id = 'concord-tokens-css';
@@ -868,6 +868,7 @@ return view.extend({
 				const btn = el('button', {
 					type: 'button',
 					className: 'cd-node-btn' + (selected ? ' is-selected' : ''),
+					title: memberName,
 					onClick: async () => {
 						if (!canSelect) {
 							showToast('当前组为自动策略组 (' + grp.type + ')，无需手动切换');

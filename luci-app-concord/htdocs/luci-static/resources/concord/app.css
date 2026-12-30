@@ -796,7 +796,7 @@ body {
 /* Proxy node grid (flat surface buttons inside panel, no nested cards) */
 .cd-node-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(228px, 1fr));
   gap: 12px;
   margin-top: 12px;
 }
@@ -816,8 +816,9 @@ body {
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  min-height: 64px;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 68px;
   transition: transform var(--dur-short) var(--cd-spring-snappy),
               background-color var(--dur-micro) ease,
               border-color var(--dur-micro) ease;
@@ -840,9 +841,10 @@ body {
 .cd-node-name {
   font-size: var(--cd-text-sm);
   font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .cd-node-meta {
@@ -1222,7 +1224,7 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 220px;
+  max-width: 360px;
 }
 
 .cd-member-pill-act {
@@ -1247,7 +1249,7 @@ body {
 
 .cd-pick-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(224px, 1fr));
   gap: 8px;
   max-height: 230px;
   overflow-y: auto;
@@ -1258,7 +1260,7 @@ body {
   appearance: none;
   border: 1px solid var(--cd-hairline);
   height: auto;
-  min-height: 54px;
+  min-height: 58px;
   line-height: 1.3;
   white-space: normal;
   background-color: var(--cd-surface);
@@ -1270,7 +1272,8 @@ body {
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  justify-content: space-between;
+  gap: 8px;
   transition: transform var(--dur-short) var(--cd-spring-snappy),
               background-color var(--dur-micro) ease,
               border-color var(--dur-micro) ease;
