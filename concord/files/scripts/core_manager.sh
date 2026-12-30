@@ -275,30 +275,46 @@ install_from_file() {
 		return 1
 	fi
 
-	# Back up the old binary, atomically install the verified candidate, roll back on failure
-	local backup="${path}.bak.$$"
+	# Back up the old binary in tmpfs (/tmp/concord/dl/old.bak) so small-flash /overlay never doubles usage
+	local backup="/tmp/concord/dl/old.bak"
 	local staged="${path}.new.$$"
 	local had_old=0
+	local stopped_for_swap=0
 	if [ -f "$path" ]; then
 		if ! cp -p "$path" "$backup"; then
-			concord_log "Core" "Failed to back up ${path}."
+			concord_log "Core" "Failed to back up ${path} to ${backup}."
 			echo "Failed to back up existing binary" >&2
 			rm -rf /tmp/concord/dl/*
 			return 1
 		fi
 		had_old=1
 	fi
-	if ! { mv -f "$candidate" "$staged" && mv -f "$staged" "$path"; }; then
-		concord_log "Core" "Failed to install new binary at ${path}; rolling back."
-		echo "Failed to install binary at ${path} (check free space)" >&2
-		rm -f "$staged"
+	if ! { cp -p "$candidate" "$staged" 2>/dev/null && mv -f "$staged" "$path" 2>/dev/null; }; then
+		rm -f "$staged" 2>/dev/null || true
+		# Low-flash fallback: stop Concord briefly to release old unlinked inode blocks on /overlay
 		if [ "$had_old" = 1 ]; then
-			mv -f "$backup" "$path" 2>/dev/null || true
-		else
-			rm -f "$path"
+			concord_log "Core" "Direct atomic swap failed (likely tight /overlay); performing stop-free-write swap..."
+			if [ -f "$PID_FILE_PATH" ] && kill -0 "$(cat "$PID_FILE_PATH" 2>/dev/null)" 2>/dev/null; then
+				/etc/init.d/concord stop >/dev/null 2>&1 || true
+				stopped_for_swap=1
+				sleep 1
+			fi
+			rm -f "$path" 2>/dev/null || true
+			sync 2>/dev/null || true
 		fi
-		rm -rf /tmp/concord/dl/*
-		return 1
+		if ! { cp -p "$candidate" "$staged" && mv -f "$staged" "$path"; }; then
+			concord_log "Core" "Failed to install new binary at ${path}; rolling back."
+			echo "Failed to install binary at ${path} (check free space)" >&2
+			rm -f "$staged" 2>/dev/null || true
+			if [ "$had_old" = 1 ]; then
+				cp -p "$backup" "$path" 2>/dev/null || true
+			else
+				rm -f "$path" 2>/dev/null || true
+			fi
+			[ "$stopped_for_swap" = 1 ] && /etc/init.d/concord start >/dev/null 2>&1 || true
+			rm -rf /tmp/concord/dl/*
+			return 1
+		fi
 	fi
 	if [ "$had_old" = 1 ]; then
 		rm -f "$backup"
@@ -311,6 +327,7 @@ install_from_file() {
 
 	rm -rf /tmp/concord/dl/*
 	rm -f /var/run/concord/core_caps.json 2>/dev/null || true
+	[ "$stopped_for_swap" = 1 ] && /etc/init.d/concord start >/dev/null 2>&1 || true
 	concord_log "Core" "Installed ${ver} to ${path} (${label})."
 	echo "$ver"
 }

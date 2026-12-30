@@ -1,22 +1,22 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=concord-core
-PKG_VERSION:=0.1.1.3
+PKG_VERSION:=0.1.2
 PKG_RELEASE:=1
 
-CONCORD_TAG:=v0.1.1%2B3
+CONCORD_TAG:=v0.1.2
 
 ifeq ($(ARCH),x86_64)
   PKG_SOURCE:=concord-v$(PKG_VERSION)-x86_64-unknown-linux-musl.tar.gz
-  PKG_HASH:=1f85177be6808a7234d942f03fffb730a955ac2160d0ca9c3426abd50faae066
+  PKG_HASH:=d52a39e242d3f75b8f81ebab21167e7e72f76395f4386abe17008b3307b407e5
 else
   # Default to aarch64 metadata when ARCH is unset during `feeds update` (DUMP=1);
   # DEPENDS:=@(aarch64||x86_64) restricts selection/builds to supported targets.
   PKG_SOURCE:=concord-v$(PKG_VERSION)-aarch64-unknown-linux-musl.tar.gz
-  PKG_HASH:=b719544edbfd738bdb9582b32f2dc68800036606dc4ff15b57f9fc19280966a7
+  PKG_HASH:=233be89c125a8eff82e619b556383ad941beb0176cb8df8881bf84784ba383ba
 endif
 
-PKG_SOURCE_URL:=https://github.com/concord-net/concord/releases/download/$(CONCORD_TAG)/
+PKG_SOURCE_URL:=https://github.com/ackd7/concord/releases/download/$(CONCORD_TAG)/
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
 PKG_LICENSE:=GPL-3.0-or-later
@@ -30,8 +30,8 @@ include $(INCLUDE_DIR)/package.mk
 define Package/concord-core
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=Concord Rust proxy core prebuilt binary (optional, for large flash devices)
-  URL:=https://github.com/concord-net/concord
+  TITLE:=Concord Rust proxy core prebuilt binary (ackd7/concord with native Tsubasa v2)
+  URL:=https://github.com/ackd7/concord
   DEPENDS:=@(aarch64||x86_64) +ca-bundle +libstdcpp +libgcc
 endef
 
